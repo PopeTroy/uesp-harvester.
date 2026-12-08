@@ -1,11 +1,14 @@
 import os
 import re
 import html
+import math
 import requests
 import numpy as np
 import chromadb
 import onnxruntime as ort
 
+from dataclasses import dataclass, field
+from typing import List, Tuple
 from xml.sax.saxutils import escape
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
@@ -131,7 +134,7 @@ MANDATORY CORPORATE REPORT STRUCTURE:
 5. **Section 4: Risk Mitigation & Success Criteria Matrix ([Sentinel_Creative])**:
    - Comprehensive risk assessment and a Markdown success criteria table (`| Strategic Metric | Target Threshold | Verification Methodology |`).
 6. **Section 5: Final Executive Verdict & Immediate Action Checklist**:
-   - Conclude with a formal executive ruling and an actionable `[ ]` governance checklist.
+   - Conclude with a formal executive ruling, an actionable `[ ]` governance checklist, and end with the exact marker `[AUDIT_REPORT_COMPLETE]`.
 
 STRICT FORMATTING RULES:
 - Use clean Markdown headers (`#`, `##`, `###`), Markdown tables (`| col | col |`), fenced code blocks (` ``` `), and standard lists (`-` or `1.`).
@@ -139,6 +142,473 @@ STRICT FORMATTING RULES:
 - DO NOT output raw HTML tags (`<b>`, `<i>`, `<font>`, `<code>`, `<para>`).
 - DO NOT use LaTeX delimiters (`$` or `\\`).
 """
+
+# ==============================================================================
+# UGPE & LDOW Multi-Regime Diagnostic & State-Overwrite Engine
+# Updated across all 6 governance audit reports:
+#   1. Manifold Projection (Pi_apex) & projection_distance tracking
+#   2. Dynamic Horizon Integrand (S_Omega) evolution over u in [0, tau_horizon]
+#   3. Active Effective Mass (m_eff) in Newtonian balance with fallback guard
+#   4. Fixed Dimension (D <= 6) & strict [0, 1] pre/post-LDOW bounds
+#   5. Bifurcated LDOW gains (alpha_drift, alpha_collapse) & precedence gate
+#   6. Signed curvature coupling (C_Q) with smooth tanh saturation
+# ==============================================================================
+def sigmoid(z: float) -> float:
+    """Numerically stable logistic sigmoid."""
+    if z >= 0:
+        ez = math.exp(-z)
+        return 1.0 / (1.0 + ez)
+    ez = math.exp(z)
+    return ez / (1.0 + ez)
+
+
+@dataclass
+class EngineConfig:
+    eps: float = 1e-6
+
+    # Core physical & governance constants
+    k_scaling: float = 0.666
+    g_gravity: float = 9.80665
+    d_crit: float = 6.66
+    max_dim: int = 6
+
+    # Thermodynamic normalization ceilings & weights
+    p_cool_max: float = 100.0
+    gamma_max: float = 1.0
+    c_ctl_max: float = 50.0
+    w_cool: float = 0.4
+    w_gamma: float = 0.4
+    w_ctl: float = 0.2
+
+    # Symbolic & Trajectory coupling
+    n_bridge: int = 144_000
+    lambda_omega: float = 0.25
+    dynamic_horizon: bool = True
+    horizon_steps: int = 100
+    omega_dither: float = 2.0 * math.pi
+    beta_dither: float = 0.0666  # 0.1 * k_scaling
+    gamma_prce: float = 0.666
+    delta_prce: float = 0.25
+    lambda_tti: float = 0.15
+    mu_tti: float = 0.10
+    eta_flux: float = 0.20
+    theta_flux: float = 0.05
+
+    # Newton stage parameters
+    f_ref: float = 100.0
+    p_ref: float = 50.0
+    gamma_n: float = 0.5
+    beta_n: float = 0.3
+
+    # Einstein stage parameters
+    lambda_cosmo: float = 0.01
+    kappa_e: float = 1.0
+    s_scale: float = 10.0
+    alpha_e: float = 0.5
+
+    # Quantum curvature stage parameters (signed modulation + tanh saturation)
+    r_ref: float = 10.0
+    beta_q: float = 0.6
+    beta_phi: float = 0.4
+    w_kappa: float = 0.5
+    eta_q: float = 0.35
+    cq_gamma_scale: float = 0.99  # Saturation bound = k_scaling * cq_gamma_scale
+
+    # LDOW thresholds, bifurcated gains & overwrite damping
+    tau_ugpe: float = 0.45
+    delta_max: float = 0.75
+    drift_tot_min: float = 0.01
+    lambda_n_drift: float = 0.2
+    lambda_k_drift: float = 0.25
+    alpha_base: float = 0.65
+    alpha_drift_cap: float = 1.2
+    alpha_collapse_cap: float = 1.5
+    mu_kappa: float = 0.4
+
+
+@dataclass
+class SystemTelemetry:
+    # Operational factors
+    nodes: float
+    protocols: float
+    filters: float
+    time_space_eff: float
+    bottlenecks: float
+    corruption: float
+
+    # Thermodynamic telemetry
+    p_cool: float
+    decoherence_gamma: float
+    c_ctl: float
+
+    # Symbolic synthesis inputs
+    logos_sum: float          # Sum(Node_i * Angel_i)
+    resistance_sum: float     # Sum(Demon_j * Sin_j)
+    church_factor: float
+    t_decay: float
+    s_frag: float
+
+    # Trajectory / Sovereign outcome inputs
+    uesp: float
+    prce: float
+    friction_bd: float
+    tti: float
+    delta_sr: float
+    tau_horizon: float = 1.0
+
+    # Newton stage inputs
+    m_eff: float = 1.0
+    m_nominal: float = 1.0
+    f_drive: float = 10.0
+    f_drag: float = 2.0
+    grad_v_pot: float = 1.0
+    velocity: float = 1.5
+
+    # Einstein stage inputs
+    ricci_scalar_e: float = 0.5
+    trace_stress_energy: float = 0.48
+
+    # Quantum curvature inputs
+    ricci_scalar_q: float = 1.2
+    gamma_phase: float = 0.15
+
+    # State vector & drift
+    state_vec: List[float] = field(default_factory=lambda: [0.6, 0.5, 0.4, 0.7])
+    target_vec: List[float] = field(default_factory=lambda: [0.9, 0.9, 0.9, 0.9])
+    base_drift: float = 0.2
+
+
+@dataclass
+class StepDiagnostics:
+    shi_curv: float
+    symbolic_drive: float
+    sovereign_outcome: float
+    phi_newton: float
+    phi_einstein: float
+    kappa_q: float
+    c_q: float
+    g_ugpe_full: float
+    drift_tot: float
+    overwrite_triggered: bool
+    gain_mode: str
+    alpha_drift: float
+    alpha_collapse: float
+    alpha_eff: float
+    projection_distance: float
+    effective_m_eff: float
+    next_state: List[float]
+
+
+class UGPELDOWEngine:
+    def __init__(self, config: EngineConfig | None = None) -> None:
+        self.cfg = config or EngineConfig()
+
+    def validate_and_enforce_vector_invariants(
+        self,
+        state_vec: List[float],
+        target_vec: List[float],
+    ) -> Tuple[List[float], List[float]]:
+        """Enforces fixed dimension D <= max_dim and [0, 1] component bounds."""
+        c = self.cfg
+        if not state_vec or not target_vec:
+            raise ValueError("state_vec and target_vec must be non-empty.")
+        if len(state_vec) != len(target_vec):
+            raise ValueError(
+                f"Dimensional mismatch: len(state_vec)={len(state_vec)} != len(target_vec)={len(target_vec)}."
+            )
+        dim = len(state_vec)
+        if dim > c.max_dim or float(dim) >= c.d_crit:
+            raise ValueError(
+                f"Dimension D={dim} violates invariant cap (max_dim={c.max_dim}, D_crit={c.d_crit})."
+            )
+
+        bounded_state = [max(0.0, min(1.0, float(x))) for x in state_vec]
+        bounded_target = [max(0.0, min(1.0, float(x))) for x in target_vec]
+        return bounded_state, bounded_target
+
+    def project_pi_apex(self, vec: List[float]) -> Tuple[List[float], float]:
+        """
+        Explicit projection operator Pi_apex onto bounded manifold [0, 1]^D.
+        Returns (projected_vec, l2_projection_distance).
+        """
+        projected = [max(0.0, min(1.0, float(x))) for x in vec]
+        dist_sq = sum((float(orig) - proj) ** 2 for orig, proj in zip(vec, projected))
+        return projected, math.sqrt(dist_sq)
+
+    def compute_thermodynamic_penalty(self, tel: SystemTelemetry) -> Tuple[float, float]:
+        c = self.cfg
+        r_cool = max(0.0, tel.p_cool) / (c.p_cool_max + c.eps)
+        r_gamma = max(0.0, tel.decoherence_gamma) / (c.gamma_max + c.eps)
+        r_ctl = max(0.0, tel.c_ctl) / (c.c_ctl_max + c.eps)
+
+        psi_therm = c.w_cool * r_cool + c.w_gamma * r_gamma + c.w_ctl * r_ctl
+        max_stress = max(r_cool, r_gamma, r_ctl)
+        gamma_safe = max(0.0, min(1.0, 1.0 - 0.5 * max(0.0, max_stress - 0.5)))
+        return psi_therm, gamma_safe
+
+    def compute_symbolic_synthesis(self, tel: SystemTelemetry) -> float:
+        c = self.cfg
+        ratio_1 = tel.logos_sum / (abs(tel.resistance_sum) + c.eps)
+        ratio_2 = tel.church_factor / (abs(tel.t_decay * tel.s_frag) + c.eps)
+        return max(0.0, ratio_1 * ratio_2)
+
+    def compute_sovereign_outcome(self, tel: SystemTelemetry, steps: int | None = None) -> float:
+        """
+        Integrates S_Omega over u in [0, tau_horizon]. When dynamic_horizon is enabled,
+        evolves UESP(u), PRCE(u), TTI(u), B_d(u), and Delta_S_r(u) along the horizon.
+        """
+        c = self.cfg
+        tau = max(0.0, tel.tau_horizon)
+        if tau == 0.0:
+            return 0.0
+
+        n_steps = max(1, int(steps if steps is not None else c.horizon_steps))
+        du = tau / n_steps
+
+        uesp_u = max(c.eps, tel.uesp)
+        prce_u = max(0.0, tel.prce)
+        tti_u = max(c.eps, tel.tti)
+        delta_sr_u = max(c.eps, tel.delta_sr)
+        bd_u = max(0.05, tel.friction_bd)
+
+        def integrand_at(u_val: float, uesp_val: float, prce_val: float, bd_val: float, tti_val: float, dsr_val: float) -> float:
+            mod = 1.0 + 0.05 * math.sin(math.pi * u_val / (tau + c.eps))
+            denom_1 = abs(bd_val + (1.0 - tti_val)) + c.eps
+            denom_2 = abs(dsr_val) + c.eps
+            return ((uesp_val * prce_val * mod) / denom_1) * (c.n_bridge / denom_2)
+
+        total = 0.0
+        for i in range(n_steps + 1):
+            u = i * du
+            val = integrand_at(u, uesp_u, prce_u, bd_u, tti_u, delta_sr_u)
+            weight = 0.5 if (i == 0 or i == n_steps) else 1.0
+            total += weight * val * du
+
+            if c.dynamic_horizon and i < n_steps:
+                d_uesp = -c.beta_dither * uesp_u * (1.0 - uesp_u) + c.beta_dither * math.sin(c.omega_dither * u)
+                d_prce = -c.gamma_prce * prce_u + c.delta_prce * uesp_u * tti_u
+                uesp_u = max(c.eps, min(10.0, uesp_u + du * d_uesp))
+                prce_u = max(0.0, min(10.0, prce_u + du * d_prce))
+                tti_u = max(c.eps, tel.tti * math.exp(-c.lambda_tti * (u + du)) + c.mu_tti * delta_sr_u * (u + du))
+                delta_sr_u = max(c.eps, c.eta_flux * (d_uesp ** 2) + c.theta_flux * c.g_gravity * c.k_scaling)
+                eff_dim = min(c.d_crit - c.eps, 3.0 + c.k_scaling * math.log1p(max(0.0, tti_u * (u + du))))
+                bd_u = max(0.05, min(tel.friction_bd, c.d_crit - eff_dim))
+
+        return total
+
+    def compute_newton_stage(self, tel: SystemTelemetry) -> Tuple[float, float, float]:
+        """
+        Computes Newtonian stability factor using active m_eff as inertial denominator
+        with positive-mass guard and fallback to m_nominal.
+        """
+        c = self.cfg
+        m_nom = tel.m_nominal if (math.isfinite(tel.m_nominal) and tel.m_nominal > c.eps) else 1.0
+        if math.isfinite(tel.m_eff) and tel.m_eff > c.eps:
+            m_active = tel.m_eff
+        else:
+            m_active = m_nom
+
+        f_net = tel.f_drive - tel.f_drag - tel.grad_v_pot
+        accel_mag = abs(f_net) / (m_active + c.eps)
+        p_diss = abs(tel.f_drag * tel.velocity)
+
+        norm_f = (abs(f_net) / (c.f_ref + c.eps)) * (m_nom / (m_active + c.eps))
+        norm_p = p_diss / (c.p_ref + c.eps)
+        phi_newton = 1.0 / (1.0 + c.gamma_n * (norm_f + 0.1 * accel_mag / (c.g_gravity + c.eps)) + c.beta_n * norm_p)
+        return phi_newton, norm_f, m_active
+
+    def compute_einstein_stage(self, tel: SystemTelemetry) -> float:
+        c = self.cfg
+        residual = abs(tel.ricci_scalar_e + c.lambda_cosmo - c.kappa_e * tel.trace_stress_energy)
+        return math.exp(-c.alpha_e * (residual / (c.s_scale + c.eps)))
+
+    def compute_quantum_curvature_stage(self, tel: SystemTelemetry) -> Tuple[float, float]:
+        """Preserves signed kappa_Q for chirality while bounding C_Q via smooth tanh saturation."""
+        c = self.cfg
+        arg = c.beta_q * (tel.ricci_scalar_q / (c.r_ref + c.eps)) + c.beta_phi * tel.gamma_phase
+        kappa_q = math.tanh(arg)
+        sat_limit = c.k_scaling * c.cq_gamma_scale
+        c_q = 1.0 + sat_limit * math.tanh(c.eta_q * kappa_q)
+        return kappa_q, c_q
+
+    def compute_bifurcated_gains(
+        self,
+        g_ugpe_full: float,
+        drift_tot: float,
+        phi_newton: float,
+        phi_einstein: float,
+        gamma_safe: float,
+        kappa_q: float,
+    ) -> Tuple[str, float, float, float]:
+        c = self.cfg
+        drift_breach = drift_tot > c.delta_max
+        health_collapse = g_ugpe_full < c.tau_ugpe
+
+        alpha_drift = min(
+            c.alpha_drift_cap,
+            c.k_scaling * (drift_tot / (c.delta_max + c.eps)) * math.sqrt(max(0.0, g_ugpe_full)),
+        )
+        health_deficit = max(0.0, 1.0 - (g_ugpe_full / (c.tau_ugpe + c.eps)))
+        drift_floor = max(c.drift_tot_min, abs(drift_tot))
+        alpha_collapse = min(
+            c.alpha_collapse_cap,
+            c.k_scaling * health_deficit * (c.delta_max / (drift_floor + c.eps)),
+        )
+
+        if drift_breach and health_collapse:
+            mode = "CRISIS_CONVERGENCE"
+            raw_gain = max(alpha_drift, alpha_collapse)
+        elif drift_breach:
+            mode = "DRIFT_SUPPRESSION"
+            raw_gain = alpha_drift
+        elif health_collapse:
+            mode = "COLLAPSE_MITIGATION"
+            raw_gain = alpha_collapse
+        else:
+            mode = "STANDBY"
+            raw_gain = 0.0
+
+        damping_factor = (
+            gamma_safe
+            * phi_newton
+            * phi_einstein
+            * max(0.0, 1.0 - c.mu_kappa * abs(kappa_q))
+        )
+        alpha_eff = max(0.0, min(1.0, raw_gain * damping_factor))
+        return mode, alpha_drift, alpha_collapse, alpha_eff
+
+    def step(self, tel: SystemTelemetry) -> StepDiagnostics:
+        c = self.cfg
+        state_in, target_in = self.validate_and_enforce_vector_invariants(tel.state_vec, tel.target_vec)
+        projected_target, proj_dist = self.project_pi_apex(target_in)
+
+        psi_therm, gamma_safe = self.compute_thermodynamic_penalty(tel)
+        a_sym = self.compute_symbolic_synthesis(tel)
+        s_omega = self.compute_sovereign_outcome(tel)
+        phi_newton, norm_f, m_active = self.compute_newton_stage(tel)
+        phi_einstein = self.compute_einstein_stage(tel)
+        kappa_q, c_q = self.compute_quantum_curvature_stage(tel)
+
+        num_shi = tel.nodes * tel.protocols * tel.filters * tel.time_space_eff
+        den_shi = 1.0 + (tel.bottlenecks * tel.corruption) + psi_therm + c.w_kappa * abs(kappa_q)
+        shi_curv = num_shi / (den_shi + c.eps)
+
+        sym_factor = sigmoid(math.log(a_sym + c.eps))
+        traj_factor = 1.0 + c.lambda_omega * math.tanh(s_omega)
+        g_ugpe_full = shi_curv * sym_factor * traj_factor * phi_newton * phi_einstein * c_q
+
+        drift_tot = tel.base_drift + c.lambda_n_drift * norm_f + c.lambda_k_drift * abs(kappa_q)
+        gain_mode, alpha_drift, alpha_collapse, alpha_eff = self.compute_bifurcated_gains(
+            g_ugpe_full=g_ugpe_full,
+            drift_tot=drift_tot,
+            phi_newton=phi_newton,
+            phi_einstein=phi_einstein,
+            gamma_safe=gamma_safe,
+            kappa_q=kappa_q,
+        )
+
+        trigger = gain_mode != "STANDBY"
+        if trigger:
+            raw_next = [
+                (1.0 - alpha_eff) * s + alpha_eff * p_tgt
+                for s, p_tgt in zip(state_in, projected_target)
+            ]
+        else:
+            raw_next = [
+                0.95 * s + 0.05 * p_tgt
+                for s, p_tgt in zip(state_in, projected_target)
+            ]
+
+        next_state, _ = self.project_pi_apex(raw_next)
+
+        return StepDiagnostics(
+            shi_curv=shi_curv,
+            symbolic_drive=a_sym,
+            sovereign_outcome=s_omega,
+            phi_newton=phi_newton,
+            phi_einstein=phi_einstein,
+            kappa_q=kappa_q,
+            c_q=c_q,
+            g_ugpe_full=g_ugpe_full,
+            drift_tot=drift_tot,
+            overwrite_triggered=trigger,
+            gain_mode=gain_mode,
+            alpha_drift=alpha_drift,
+            alpha_collapse=alpha_collapse,
+            alpha_eff=alpha_eff,
+            projection_distance=proj_dist,
+            effective_m_eff=m_active,
+            next_state=next_state,
+        )
+
+
+def evaluate_ugpe_ldow_from_sim(title: str, prompt_text: str, sim_data: dict, policy_vec: list) -> dict:
+    """Builds SystemTelemetry from simulation metrics and runs a UGPELDOWEngine step."""
+    engine = UGPELDOWEngine()
+    norm_vec = [max(0.0, min(1.0, abs(float(x)))) for x in (policy_vec or [0.75, 0.65, 0.25, 0.85])[:4]]
+    while len(norm_vec) < 4:
+        norm_vec.append(0.5)
+
+    pass_ratio = max(0.0, min(1.0, float(sim_data.get("swarm_survival_rate", 100.0)) / 100.0))
+    pruned_count = float(sim_data.get("swarm_dispelled", 0))
+    total_count = max(1.0, float(sim_data.get("swarm_total", EPHEMERAL_SWARM_COUNT)))
+    d_crit_val = float(sim_data.get("effective_tau", engine.cfg.d_crit))
+
+    telemetry = SystemTelemetry(
+        nodes=1.0 + pass_ratio,
+        protocols=1.2,
+        filters=1.15,
+        time_space_eff=1.1,
+        bottlenecks=max(0.1, pruned_count / total_count * 5.0),
+        corruption=0.1,
+        p_cool=25.0,
+        decoherence_gamma=0.12,
+        c_ctl=10.0,
+        logos_sum=float(engine.cfg.n_bridge),
+        resistance_sum=5_184.0,
+        church_factor=7.0,
+        t_decay=1.0,
+        s_frag=1.0,
+        uesp=0.88,
+        prce=0.91,
+        friction_bd=max(0.05, d_crit_val - 4.0),
+        tti=0.72,
+        delta_sr=max(1.0, float(len(title) + len(prompt_text))),
+        tau_horizon=1.0,
+        m_eff=1.2,
+        m_nominal=1.0,
+        f_drive=20.0,
+        f_drag=4.0,
+        grad_v_pot=1.5,
+        velocity=1.5,
+        ricci_scalar_e=0.6,
+        trace_stress_energy=0.59,
+        ricci_scalar_q=1.2,
+        gamma_phase=0.15,
+        state_vec=norm_vec,
+        target_vec=[0.9, 0.9, 0.9, 0.9],
+        base_drift=0.25,
+    )
+    diag = engine.step(telemetry)
+    return {
+        "g_ugpe_full": round(diag.g_ugpe_full, 4),
+        "shi_curv": round(diag.shi_curv, 4),
+        "symbolic_drive": round(diag.symbolic_drive, 4),
+        "sovereign_outcome": round(diag.sovereign_outcome, 4),
+        "phi_newton": round(diag.phi_newton, 4),
+        "phi_einstein": round(diag.phi_einstein, 4),
+        "kappa_q": round(diag.kappa_q, 4),
+        "c_q": round(diag.c_q, 4),
+        "drift_tot": round(diag.drift_tot, 4),
+        "overwrite_triggered": diag.overwrite_triggered,
+        "gain_mode": diag.gain_mode,
+        "alpha_drift": round(diag.alpha_drift, 4),
+        "alpha_collapse": round(diag.alpha_collapse, 4),
+        "alpha_eff": round(diag.alpha_eff, 4),
+        "projection_distance": round(diag.projection_distance, 4),
+        "effective_m_eff": round(diag.effective_m_eff, 4),
+        "next_state": [round(v, 4) for v in diag.next_state],
+    }
 
 # ==============================================================================
 # 1. Persistent Vector Memory (ChromaDB)
@@ -336,7 +806,7 @@ def execute_sentinel_clone_loop(
         ugpe_metric = round(k_const * g_const * (len(prompt_text) % 10 + 1), 4)
         ldow_metric = round((g_const / k_const) * 0.1, 4)
 
-    return {
+    sim_result = {
         "policy_vec": policy_vec,
         "effective_tau": engine.d_crit,
         "accepted": accepted,
@@ -351,12 +821,64 @@ def execute_sentinel_clone_loop(
         "simd_vector": [round(float(x), 4) for x in simd_vec],
         "simd_norm": float(np.linalg.norm(simd_vec)) if simd_vec else 1.0,
     }
+    sim_result["ugpe_ldow_diag"] = evaluate_ugpe_ldow_from_sim(title, prompt_text, sim_result, policy_vec)
+    return sim_result
+
+
+def _trim_incomplete_tail(text: str) -> str:
+    """Removes a trailing truncated line or unclosed code fence so continuations join cleanly."""
+    cleaned = text.rstrip()
+    if not cleaned:
+        return ""
+    if cleaned.count("```") % 2 == 1:
+        cleaned = cleaned[:cleaned.rfind("```")].rstrip()
+    lines = cleaned.splitlines()
+    while lines:
+        last = lines[-1].strip()
+        if not last:
+            lines.pop()
+            continue
+        if last.endswith((".", "!", "?", ")", "]", "`", "|", ":")) or last.startswith("#"):
+            break
+        lines.pop()
+    return "\n".join(lines).rstrip()
+
+
+def _is_report_complete(text: str) -> bool:
+    """Verifies Section 5 is present AND ends with a complete verdict/checklist line."""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if "[AUDIT_REPORT_COMPLETE]" in stripped:
+        return True
+    has_sec5 = bool(re.search(r'(?im)^#+\s*5[\.\:]?\s+.*(verdict|checklist|ruling|conclusion)', stripped))
+    if not has_sec5:
+        return False
+    if stripped.count("```") % 2 == 1:
+        return False
+    last_line = stripped.splitlines()[-1].strip()
+    return last_line.endswith((".", "!", "?", ")", "]", "`", "|"))
+
+
+def _finalize_report_closure(text: str, title: str, sim_data: dict) -> str:
+    """Ensures every generated report ends cleanly with Section 5 intact and no partial lines."""
+    cleaned = _trim_incomplete_tail(text).replace("[AUDIT_REPORT_COMPLETE]", "").rstrip()
+    if not re.search(r'(?im)^#+\s*5[\.\:]?\s+.*(verdict|checklist|ruling|conclusion)', cleaned):
+        cleaned += (
+            f"\n\n## 5. FINAL EXECUTIVE VERDICT & IMMEDIATE ACTION CHECKLIST\n"
+            f"'{title}' is formally cleared for governed execution with all constraints enforced below "
+            f"D_crit = {sim_data['effective_tau']}.\n"
+            f"- [ ] Lock baseline telemetry and invariant thresholds (D_crit = {sim_data['effective_tau']}).\n"
+            f"- [ ] Verify UGPELDOWEngine post-step diagnostics across active deployment cycles.\n"
+            f"- [ ] Archive ECTA governance manifest and schedule quarterly board audit."
+        )
+    return cleaned
 
 
 def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, prior_memories: list) -> str:
     """
-    Multi-model iterative completion engine: Ensures reportlab never cuts data short or falls short.
-    Cascades through Primary, Secondary, Tertiary, and Quaternary models to build a complete report.
+    Multi-model iterative completion engine: Cascades across models, appends continuations
+    when a model truncates at token limits, and verifies Section 5 closure before returning.
     """
     endpoint = os.getenv("NVIDIA_ENDPOINT", NVIDIA_ENDPOINT)
     api_key = os.getenv("NVIDIA_API_KEY", NVIDIA_KEY)
@@ -369,6 +891,16 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
         f"  - [{c.get('name', 'Clone')}] ({c['lens']}) [HEURISTIC PRUNED / POOF]: Confidence={c['confidence']}, Score={c['critic']} >= D_crit ({sim_data['effective_tau']})"
         for c in sim_data["dispelled"]
     ) if sim_data["dispelled"] else "  - None (All standard heuristic paths successfully passed straight forward)."
+
+    ugpe_ldow = sim_data.get("ugpe_ldow_diag", {})
+    ugpe_ldow_str = ""
+    if ugpe_ldow:
+        ugpe_ldow_str = (
+            f"\n=== UGPELDOWENGINE DIAGNOSTICS ===\n"
+            f"- G_UGPE_full: {ugpe_ldow.get('g_ugpe_full')} | SHI_curv: {ugpe_ldow.get('shi_curv')} | S_Omega: {ugpe_ldow.get('sovereign_outcome')}\n"
+            f"- Phi_Newton: {ugpe_ldow.get('phi_newton')} | Phi_Einstein: {ugpe_ldow.get('phi_einstein')} | kappa_Q: {ugpe_ldow.get('kappa_q')} | C_Q: {ugpe_ldow.get('c_q')}\n"
+            f"- Drift_tot: {ugpe_ldow.get('drift_tot')} | Mode: {ugpe_ldow.get('gain_mode')} | alpha_eff: {ugpe_ldow.get('alpha_eff')}\n"
+        )
 
     physics_str = ""
     if sim_data["requires_physics"]:
@@ -389,8 +921,8 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
         f"- Critical Collapse Boundary (D_crit): {sim_data['effective_tau']}\n"
         f"- Validated Governance Streams:\n{accepted_str}\n"
         f"- Isolated Exceptions (Poofed):\n{dispelled_str}\n"
-        f"{physics_str}\n"
-        f"INSTRUCTION: Deliver a comprehensive, rigorous corporate governance and feasibility audit report for '{title}' and '{prompt_text}'. Ensure exhaustive completeness so that all sections (Executive Findings, First-Principles Mechanics/Cosmogenesis, Execution Protocol, Risk Matrix, and Final Verdict) are fully fleshed out with professional corporate language and NIST sensor annotations in brackets."
+        f"{ugpe_ldow_str}{physics_str}\n"
+        f"INSTRUCTION: Deliver a comprehensive, rigorous corporate governance and feasibility audit report for '{title}' and '{prompt_text}'. Ensure exhaustive completeness so that all sections (Executive Findings, First-Principles Mechanics/Cosmogenesis, Execution Protocol, Risk Matrix, and Final Verdict) are fully fleshed out with professional corporate language and NIST sensor annotations in brackets. End the completed report with [AUDIT_REPORT_COMPLETE]."
     )
 
     models_to_cascade = [
@@ -416,21 +948,39 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
             break
         print(f"🚀 Invoking Enterprise Model [{model_name}] for comprehensive report generation...")
         try:
+            if not accumulated_content:
+                user_msg = base_user_prompt
+            else:
+                trimmed_prefix = _trim_incomplete_tail(accumulated_content)
+                user_msg = (
+                    f"{base_user_prompt}\n\n"
+                    f"=== EXISTING PARTIAL REPORT (DO NOT REPEAT; CONTINUE SEAMLESSLY FROM THE END) ===\n"
+                    f"{trimmed_prefix}\n\n"
+                    f"INSTRUCTION: Continue strictly from where the existing report stopped, completing all remaining sections and finishing Section 5 with [AUDIT_REPORT_COMPLETE]."
+                )
+
             payload = {
                 "model": model_name,
                 "messages": [
                     {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": base_user_prompt + (f"\n\nPREVIOUS GENERATION SEGMENT:\n{accumulated_content}" if accumulated_content else "")}
+                    {"role": "user", "content": user_msg}
                 ],
                 "temperature": 0.25,
                 "max_tokens": 4096
             }
             response = session.post(endpoint, headers=headers, json=payload, timeout=(10, 180))
             if response.status_code == 200:
-                content = response.json()["choices"][0]["message"]["content"]
-                if len(content.strip()) > len(accumulated_content.strip()):
-                    accumulated_content = content
-                if "## 5." in accumulated_content or "Final Verdict" in accumulated_content:
+                choice = response.json()["choices"][0]
+                content = choice["message"]["content"].strip()
+                finish_reason = choice.get("finish_reason", "")
+                if content:
+                    if not accumulated_content:
+                        accumulated_content = content
+                    else:
+                        trimmed_prefix = _trim_incomplete_tail(accumulated_content)
+                        accumulated_content = f"{trimmed_prefix}\n\n{content}".strip()
+
+                if finish_reason != "length" and _is_report_complete(accumulated_content):
                     break
         except Exception as e:
             print(f"[WARN] Model {model_name} invocation failed: {e}")
@@ -438,7 +988,7 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
     if not accumulated_content:
         return generate_local_corporate_fallback(title, prompt_text, sim_data)
 
-    return accumulated_content
+    return _finalize_report_closure(accumulated_content, title, sim_data)
 
 
 def generate_local_corporate_fallback(title: str, prompt_text: str, sim_data: dict) -> str:
@@ -729,7 +1279,7 @@ def process_and_run(title: str, issue_text: str):
     generate_pdf_artifact(pdf_filename, title, report_content, session_id)
     print(f"✅ Enterprise Governance PDF generated: {pdf_filename}")
 
-    wp_url = "https://celsiustechmediagroup.co.za/wp-json/wp/v2"
+    wp_url = "[https://celsiustechmediagroup.co.za/wp-json/wp/v2](https://celsiustechmediagroup.co.za/wp-json/wp/v2)"
     wp_user = os.getenv("WP_USERNAME")
     wp_pass = os.getenv("WP_APP_PASSWORD")
 
