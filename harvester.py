@@ -17,6 +17,13 @@ from urllib3.util import Retry
 import uesp_quantum_core
 from local_engine import ShadowCloneMemory, TeacherStudentDistillation, PIDController
 
+try:
+    import em_sand_bench
+    HAS_EM_SAND_BENCH = True
+except ImportError:
+    em_sand_bench = None
+    HAS_EM_SAND_BENCH = False
+
 # ReportLab Graphics Engine & Multi-Pass Flowable Protection
 from reportlab.lib.pagesizes import letter
 from reportlab.lib import colors
@@ -542,6 +549,65 @@ class UGPELDOWEngine:
         )
 
 
+def run_em_sand_benchmark_bridge(title: str, prompt_text: str) -> dict:
+    """Runs em_sand_bench simulation and silent-passenger probe without altering existing flows."""
+    if not HAS_EM_SAND_BENCH:
+        return {"available": False, "lattice_type": "quartz_sio2"}
+
+    combined = f"{title} {prompt_text}".lower()
+    chosen_lattice = os.getenv("EM_LATTICE_TYPE")
+    if not chosen_lattice:
+        if "dark" in combined or "non-em" in combined or "neutrino" in combined:
+            chosen_lattice = "dark_sector_non_em"
+        elif "corundum" in combined or "al2o3" in combined:
+            chosen_lattice = "corundum_al2o3"
+        elif "glass" in combined or "amorphous" in combined:
+            chosen_lattice = "glass_amorphous"
+        else:
+            chosen_lattice = "quartz_sio2"
+
+    default_em = (
+        0.0
+        if chosen_lattice in ("dark_sector_non_em", "neutrino_weak_neutral", "neutron_nuclear_neutral", "em_neutral_dark_proxy")
+        else 0.5
+    )
+    chosen_em = float(os.getenv("EM_COUPLING", default_em))
+    chosen_weathering = float(os.getenv("EM_WEATHERING_INDEX", 0.15))
+
+    sim_out = em_sand_bench.run_simulation(
+        steps=40,
+        target_mass_gev=em_sand_bench.DM_THRESHOLD_GEV,
+        em_coupling=chosen_em,
+        qd_radius_nm=3.2,
+        lattice_type=chosen_lattice,
+        weathering_index=chosen_weathering,
+        time_dilation=em_sand_bench.DEFAULT_TIME_DILATION,
+        cadence_hz=em_sand_bench.DEFAULT_CADENCE_HZ,
+    )
+    probe_out = em_sand_bench.isolate_silent_passenger_probe(
+        steps=80,
+        probe_step=40,
+        probe_amplitude_gev=4.0,
+        qd_radius_nm=3.2,
+        time_dilation=em_sand_bench.DEFAULT_TIME_DILATION,
+    )
+    td = sim_out["threshold_and_lattice_diag"]
+    return {
+        "available": True,
+        "lattice_type": sim_out["lattice_type"],
+        "category": sim_out["category"],
+        "structural_order": round(float(sim_out["structural_order"]), 4),
+        "em_coupling": round(float(sim_out["em_coupling"]), 4),
+        "direct_em_optical_signature": bool(td["direct_em_optical_signature"]),
+        "buoyancy_measurable": bool(sim_out["weighing_summary"]["buoyancy_measurable"]),
+        "final_smoothed_mass_gev": round(float(td["final_smoothed_mass_gev"]), 4),
+        "distance_to_31_7_gev": round(float(td["distance_to_threshold_gev"]), 4),
+        "final_mwir_std_um": round(float(sim_out["smoothed_mwir_std_um"][-1]), 5),
+        "silent_probe_dist_31_7_gev": round(float(probe_out["final_distance_to_31_7_gev"]), 4),
+        "silent_probe_snr": round(float(probe_out["final_spec_snr"]), 4),
+    }
+
+
 def evaluate_ugpe_ldow_from_sim(title: str, prompt_text: str, sim_data: dict, policy_vec: list) -> dict:
     """Builds SystemTelemetry from simulation metrics and runs a UGPELDOWEngine step."""
     engine = UGPELDOWEngine()
@@ -554,15 +620,30 @@ def evaluate_ugpe_ldow_from_sim(title: str, prompt_text: str, sim_data: dict, po
     total_count = max(1.0, float(sim_data.get("swarm_total", EPHEMERAL_SWARM_COUNT)))
     d_crit_val = float(sim_data.get("effective_tau", engine.cfg.d_crit))
 
+    em_bench = sim_data.get("em_bench", {})
+    if em_bench.get("available"):
+        em_active = bool(em_bench.get("direct_em_optical_signature", True))
+        order = float(em_bench.get("structural_order", 0.8))
+        mwir_std = float(em_bench.get("final_mwir_std_um", 0.02))
+        gamma_val = max(0.02, min(0.95, 0.25 - 0.15 * order + (0.10 if not em_active else 0.0)))
+        corr_val = max(0.02, min(0.80, 0.15 * (1.0 - order) + min(0.25, mwir_std * 5.0)))
+        m_eff_val = max(0.25, float(em_bench.get("final_smoothed_mass_gev", 31.7)) / 31.7)
+        gamma_phase_val = 0.15 if em_active else -0.15
+    else:
+        gamma_val = 0.12
+        corr_val = 0.1
+        m_eff_val = 1.2
+        gamma_phase_val = 0.15
+
     telemetry = SystemTelemetry(
         nodes=1.0 + pass_ratio,
         protocols=1.2,
         filters=1.15,
         time_space_eff=1.1,
         bottlenecks=max(0.1, pruned_count / total_count * 5.0),
-        corruption=0.1,
+        corruption=corr_val,
         p_cool=25.0,
-        decoherence_gamma=0.12,
+        decoherence_gamma=gamma_val,
         c_ctl=10.0,
         logos_sum=float(engine.cfg.n_bridge),
         resistance_sum=5_184.0,
@@ -575,7 +656,7 @@ def evaluate_ugpe_ldow_from_sim(title: str, prompt_text: str, sim_data: dict, po
         tti=0.72,
         delta_sr=max(1.0, float(len(title) + len(prompt_text))),
         tau_horizon=1.0,
-        m_eff=1.2,
+        m_eff=m_eff_val,
         m_nominal=1.0,
         f_drive=20.0,
         f_drag=4.0,
@@ -584,7 +665,7 @@ def evaluate_ugpe_ldow_from_sim(title: str, prompt_text: str, sim_data: dict, po
         ricci_scalar_e=0.6,
         trace_stress_energy=0.59,
         ricci_scalar_q=1.2,
-        gamma_phase=0.15,
+        gamma_phase=gamma_phase_val,
         state_vec=norm_vec,
         target_vec=[0.9, 0.9, 0.9, 0.9],
         base_drift=0.25,
@@ -806,6 +887,8 @@ def execute_sentinel_clone_loop(
         ugpe_metric = round(k_const * g_const * (len(prompt_text) % 10 + 1), 4)
         ldow_metric = round((g_const / k_const) * 0.1, 4)
 
+    em_bench = run_em_sand_benchmark_bridge(title, prompt_text)
+
     sim_result = {
         "policy_vec": policy_vec,
         "effective_tau": engine.d_crit,
@@ -820,6 +903,7 @@ def execute_sentinel_clone_loop(
         "ldow_metric": ldow_metric,
         "simd_vector": [round(float(x), 4) for x in simd_vec],
         "simd_norm": float(np.linalg.norm(simd_vec)) if simd_vec else 1.0,
+        "em_bench": em_bench,
     }
     sim_result["ugpe_ldow_diag"] = evaluate_ugpe_ldow_from_sim(title, prompt_text, sim_result, policy_vec)
     return sim_result
@@ -902,6 +986,17 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
             f"- Drift_tot: {ugpe_ldow.get('drift_tot')} | Mode: {ugpe_ldow.get('gain_mode')} | alpha_eff: {ugpe_ldow.get('alpha_eff')}\n"
         )
 
+    em_bench = sim_data.get("em_bench", {})
+    em_bench_str = ""
+    if em_bench.get("available"):
+        em_bench_str = (
+            f"\n=== EM SAND BENCHMARK TELEMETRY ===\n"
+            f"- Lattice / Sector: {em_bench.get('lattice_type')} ({em_bench.get('category')}) | Order={em_bench.get('structural_order')} | EM Coupling={em_bench.get('em_coupling')}\n"
+            f"- Direct EM Optical: {em_bench.get('direct_em_optical_signature')} | Buoyancy Measurable: {em_bench.get('buoyancy_measurable')}\n"
+            f"- RTS Smoothed Mass: {em_bench.get('final_smoothed_mass_gev')} GeV (Delta vs 31.7 GeV: {em_bench.get('distance_to_31_7_gev')}) | MWIR Std: {em_bench.get('final_mwir_std_um')} um\n"
+            f"- Silent Probe Dist vs 31.7 GeV: {em_bench.get('silent_probe_dist_31_7_gev')} GeV | SNR: {em_bench.get('silent_probe_snr')}\n"
+        )
+
     physics_str = ""
     if sim_data["requires_physics"]:
         physics_str = (
@@ -921,7 +1016,7 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
         f"- Critical Collapse Boundary (D_crit): {sim_data['effective_tau']}\n"
         f"- Validated Governance Streams:\n{accepted_str}\n"
         f"- Isolated Exceptions (Poofed):\n{dispelled_str}\n"
-        f"{ugpe_ldow_str}{physics_str}\n"
+        f"{ugpe_ldow_str}{em_bench_str}{physics_str}\n"
         f"INSTRUCTION: Deliver a comprehensive, rigorous corporate governance and feasibility audit report for '{title}' and '{prompt_text}'. Ensure exhaustive completeness so that all sections (Executive Findings, First-Principles Mechanics/Cosmogenesis, Execution Protocol, Risk Matrix, and Final Verdict) are fully fleshed out with professional corporate language and NIST sensor annotations in brackets. End the completed report with [AUDIT_REPORT_COMPLETE]."
     )
 
