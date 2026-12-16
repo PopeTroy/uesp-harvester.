@@ -8,7 +8,7 @@ import chromadb
 import onnxruntime as ort
 
 from dataclasses import dataclass, field
-from typing import List, Tuple
+from typing import Any, List, Tuple
 from xml.sax.saxutils import escape
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
@@ -16,6 +16,846 @@ from urllib3.util import Retry
 # Local Repository Modules
 import uesp_quantum_core
 from local_engine import ShadowCloneMemory, TeacherStudentDistillation, PIDController
+
+# ==============================================================================
+# Integrated em_sand_bench Module (Sand / Lattice / Neutral / Cosmogenesis)
+# ==============================================================================
+DM_THRESHOLD_GEV: float = 31.7
+HIGGS_MASS_GEV: float = 125.2
+DEFAULT_TIME_DILATION: float = 6000.0
+DEFAULT_CADENCE_HZ: float = 60.0
+PLANCK_LENGTH_M: float = 1.616255e-35
+MEGA_CIRCUIT_NODES: int = 144_000
+UNIVERSAL_SCALING_K: float = 0.666
+DEFAULT_DM_MATTER_FRACTION: float = 0.85
+
+LATTICE_PRESETS: dict[str, dict[str, Any]] = {
+    "quartz_sio2": {
+        "category": "ordered_crystal",
+        "has_crystal_lattice": True,
+        "structural_order": 0.96,
+        "em_interactive": True,
+        "base_mwir_um": 4.35,
+        "base_swir_um": 1.65,
+        "density_g_cm3": 2.65,
+        "refractive_index": 1.544,
+    },
+    "corundum_al2o3": {
+        "category": "ordered_crystal",
+        "has_crystal_lattice": True,
+        "structural_order": 0.98,
+        "em_interactive": True,
+        "base_mwir_um": 4.50,
+        "base_swir_um": 1.50,
+        "density_g_cm3": 3.98,
+        "refractive_index": 1.768,
+    },
+    "glass_amorphous": {
+        "category": "amorphous_solid",
+        "has_crystal_lattice": False,
+        "structural_order": 0.12,
+        "em_interactive": True,
+        "base_mwir_um": 4.10,
+        "base_swir_um": 1.45,
+        "density_g_cm3": 2.50,
+        "refractive_index": 1.515,
+    },
+    "disordered_bedrock": {
+        "category": "weathered_amorphous",
+        "has_crystal_lattice": False,
+        "structural_order": 0.22,
+        "em_interactive": True,
+        "base_mwir_um": 4.65,
+        "base_swir_um": 1.85,
+        "density_g_cm3": 2.75,
+        "refractive_index": 1.620,
+    },
+    "dark_sector_non_em": {
+        "category": "non_em_dark_sector",
+        "has_crystal_lattice": False,
+        "structural_order": 0.0,
+        "em_interactive": False,
+        "base_mwir_um": 4.20,
+        "base_swir_um": 1.55,
+        "density_g_cm3": 1.0,
+        "refractive_index": 1.0,
+    },
+}
+
+NEUTRAL_AND_NON_EM_PRESETS: dict[str, dict[str, Any]] = {
+    "neutrino_weak_neutral": {
+        "category": "neutral_weak_sector",
+        "has_crystal_lattice": False,
+        "structural_order": 0.0,
+        "em_interactive": False,
+        "weak_interactive": True,
+        "nuclear_interactive": False,
+        "base_mwir_um": 4.20,
+        "base_swir_um": 1.55,
+        "density_g_cm3": 0.0,
+        "refractive_index": 1.0,
+    },
+    "neutron_nuclear_neutral": {
+        "category": "em_neutral_nuclear_matter",
+        "has_crystal_lattice": False,
+        "structural_order": 0.05,
+        "em_interactive": False,
+        "weak_interactive": True,
+        "nuclear_interactive": True,
+        "base_mwir_um": 4.20,
+        "base_swir_um": 1.55,
+        "density_g_cm3": 1.0,
+        "refractive_index": 1.0,
+    },
+    "em_neutral_dark_proxy": {
+        "category": "non_em_dark_sector",
+        "has_crystal_lattice": False,
+        "structural_order": 0.0,
+        "em_interactive": False,
+        "weak_interactive": False,
+        "nuclear_interactive": False,
+        "base_mwir_um": 4.20,
+        "base_swir_um": 1.55,
+        "density_g_cm3": 1.0,
+        "refractive_index": 1.0,
+    },
+}
+
+COSMOGENESIS_STAGES: list[dict[str, Any]] = [
+    {"stage": "primordial_seeds", "scale_factor_a": 1e-6, "overdensity_delta": 1.05},
+    {"stage": "recombination_cmb", "scale_factor_a": 1e-3, "overdensity_delta": 1.25},
+    {"stage": "halo_filament_growth", "scale_factor_a": 0.25, "overdensity_delta": 4.50},
+    {"stage": "cosmic_web_present", "scale_factor_a": 1.00, "overdensity_delta": 12.00},
+]
+
+
+def partitioned_gravitational_coupling(
+    dm_matter_fraction: float = DEFAULT_DM_MATTER_FRACTION,
+    g_const: float = 6.67430e-11,
+    g_local_m_s2: float = 9.80665,
+) -> dict[str, float]:
+    """
+    Partitions standard gravitational coupling into the dark-matter share
+    (default 0.85 of total matter) and baryonic/EM-active share (0.15),
+    preserving total gravitational coupling (f_dm + f_baryon = 1.0).
+    """
+    f_dm = float(np.clip(dm_matter_fraction, 0.0, 1.0))
+    f_baryon = 1.0 - f_dm
+    return {
+        "f_dm": f_dm,
+        "f_baryon": f_baryon,
+        "G_total": float(g_const),
+        "G_dm_share": float(g_const) * f_dm,
+        "G_baryon_share": float(g_const) * f_baryon,
+        "g_local_total_m_s2": float(g_local_m_s2),
+        "g_dm_weighted_m_s2": float(g_local_m_s2) * f_dm,
+        "g_baryon_weighted_m_s2": float(g_local_m_s2) * f_baryon,
+    }
+
+
+def brus_confinement_energy_ev(radius_nm: float, band_gap_ev: float = 2.4,
+                               eff_mass_ratio: float = 0.25) -> float:
+    """Simplified Brus-like quantum dot confinement shift in eV."""
+    r_safe = max(0.5, float(radius_nm))
+    confinement = 3.757 / (eff_mass_ratio * (r_safe ** 2))
+    return float(band_gap_ev + confinement)
+
+
+def newtonian_potential_and_accel(
+    mass_gev: float,
+    radius_m: float = 1e-9,
+    dm_matter_fraction: float = DEFAULT_DM_MATTER_FRACTION,
+    em_active: bool = True,
+) -> dict[str, float]:
+    """
+    Computes scaled gravitational potential and acceleration proxies using the
+    85% dark-matter / 15% baryonic gravitational partition while preserving
+    total coupling (f_dm + f_baryon = 1.0).
+    """
+    gev_to_kg = 1.78266192e-27
+    partition = partitioned_gravitational_coupling(dm_matter_fraction=dm_matter_fraction)
+    g_active = partition["G_baryon_share"] if em_active else partition["G_dm_share"]
+    g_weight = partition["f_baryon"] if em_active else partition["f_dm"]
+
+    m_kg = max(0.0, float(mass_gev)) * gev_to_kg
+    r_safe = max(1e-18, float(radius_m))
+    potential = -g_active * m_kg / r_safe
+    accel = g_active * m_kg / (r_safe ** 2)
+    return {
+        "mass_kg": m_kg,
+        "radius_m": r_safe,
+        "f_dm": partition["f_dm"],
+        "f_baryon": partition["f_baryon"],
+        "channel_weight": g_weight,
+        "g_channel_m3_kg_s2": g_active,
+        "potential_j_per_kg": potential,
+        "accel_m_per_s2": accel,
+    }
+
+
+def einstein_gr_clock_factor(mass_gev: float, radius_m: float = 1e-9) -> float:
+    """Weak-field relativistic time-dilation factor sqrt(max(0.05, 1 - 2GM/(rc^2)))."""
+    gev_to_kg = 1.78266192e-27
+    g_const = 6.67430e-11
+    c_sq = (2.99792458e8) ** 2
+    m_kg = max(0.0, float(mass_gev)) * gev_to_kg
+    r_safe = max(1e-18, float(radius_m))
+    rs_over_r = (2.0 * g_const * m_kg) / (r_safe * c_sq)
+    return float(math.sqrt(max(0.05, 1.0 - min(0.95, rs_over_r))))
+
+
+def alcubierre_shape_profile(r_norm: float, sigma: float = 3.0, r_bubble: float = 1.0) -> float:
+    """Smooth top-hat shape function f(r) in [0, 1]."""
+    r_val = max(0.0, float(r_norm))
+    denom = math.tanh(sigma * max(0.1, float(r_bubble)))
+    if denom == 0.0:
+        return 0.0
+    num = math.tanh(sigma * (float(r_bubble) - r_val)) + denom
+    return float(np.clip(0.5 * num / denom, 0.0, 1.0))
+
+
+def cymatic_modal_response(step: int, cadence_hz: float, mode_n: int = 3,
+                           structural_order: float = 0.8) -> float:
+    """Oscillatory cymatic response weighted by structural order."""
+    dt = 1.0 / max(1.0, float(cadence_hz))
+    t = step * dt
+    order_weight = 0.25 + 0.75 * float(np.clip(structural_order, 0.0, 1.0))
+    return float(order_weight * math.cos(2.0 * math.pi * mode_n * cadence_hz * t * 0.01))
+
+
+def oscillator_frequency_alignment(omega_a: float, omega_b: float, coupling: float = 0.35) -> float:
+    """Kuramoto-like two-oscillator frequency update."""
+    diff = float(omega_b) - float(omega_a)
+    return float(omega_a + coupling * math.sin(diff))
+
+
+def cern_higgs_constraint_check(mass_gev: float, em_coupling: float,
+                                portal_coupling: float = 0.02) -> dict[str, Any]:
+    """
+    Evaluates collider-inspired invisible/portal constraints relative to m_H/2.
+    """
+    half_higgs = 0.5 * HIGGS_MASS_GEV
+    em_dark = abs(float(em_coupling)) < 1e-6
+    below_half_higgs = float(mass_gev) < half_higgs
+    portal_allowed = abs(float(portal_coupling)) <= 0.10
+    return {
+        "em_dark": em_dark,
+        "mass_gev": float(mass_gev),
+        "half_higgs_bound_gev": half_higgs,
+        "below_half_higgs_invisible_window": below_half_higgs,
+        "portal_coupling": float(portal_coupling),
+        "portal_allowed": portal_allowed,
+        "status": "consistent_non_em_proxy" if (em_dark and portal_allowed) else "em_or_portal_active",
+    }
+
+
+def _resolve_preset(lattice_type: str) -> dict[str, Any]:
+    if lattice_type in LATTICE_PRESETS:
+        return LATTICE_PRESETS[lattice_type]
+    if lattice_type in NEUTRAL_AND_NON_EM_PRESETS:
+        return NEUTRAL_AND_NON_EM_PRESETS[lattice_type]
+    return LATTICE_PRESETS["quartz_sio2"]
+
+
+def kalman_and_rts_smooth(z_mass: np.ndarray, z_mwir: np.ndarray,
+                           process_var_mass: float = 0.25,
+                           meas_var_mass: float = 0.65,
+                           process_var_mwir: float = 0.002,
+                           meas_var_mwir: float = 0.015) -> dict[str, np.ndarray]:
+    """
+    1D independent Kalman forward pass and Rauch-Tung-Striebel (RTS) backward
+    smoother for mass (GeV) and MWIR wavelength (um).
+    """
+    n = len(z_mass)
+    m_filt = np.zeros(n, dtype=float)
+    p_filt = np.zeros(n, dtype=float)
+    m_pred = np.zeros(n, dtype=float)
+    p_pred = np.zeros(n, dtype=float)
+
+    w_filt = np.zeros(n, dtype=float)
+    pw_filt = np.zeros(n, dtype=float)
+    w_pred = np.zeros(n, dtype=float)
+    pw_pred = np.zeros(n, dtype=float)
+
+    m_filt[0] = float(z_mass[0])
+    p_filt[0] = meas_var_mass
+    w_filt[0] = float(z_mwir[0])
+    pw_filt[0] = meas_var_mwir
+
+    for k in range(1, n):
+        m_pred[k] = m_filt[k - 1]
+        p_pred[k] = p_filt[k - 1] + process_var_mass
+        k_m = p_pred[k] / (p_pred[k] + meas_var_mass)
+        m_filt[k] = m_pred[k] + k_m * (float(z_mass[k]) - m_pred[k])
+        p_filt[k] = (1.0 - k_m) * p_pred[k]
+
+        w_pred[k] = w_filt[k - 1]
+        pw_pred[k] = pw_filt[k - 1] + process_var_mwir
+        k_w = pw_pred[k] / (pw_pred[k] + meas_var_mwir)
+        w_filt[k] = w_pred[k] + k_w * (float(z_mwir[k]) - w_pred[k])
+        pw_filt[k] = (1.0 - k_w) * pw_pred[k]
+
+    m_smooth = m_filt.copy()
+    p_smooth = p_filt.copy()
+    w_smooth = w_filt.copy()
+    pw_smooth = pw_filt.copy()
+
+    for k in range(n - 2, -1, -1):
+        c_m = p_filt[k] / max(p_pred[k + 1], 1e-12)
+        m_smooth[k] = m_filt[k] + c_m * (m_smooth[k + 1] - m_pred[k + 1])
+        p_smooth[k] = max(1e-9, p_filt[k] + (c_m ** 2) * (p_smooth[k + 1] - p_pred[k + 1]))
+
+        c_w = pw_filt[k] / max(pw_pred[k + 1], 1e-12)
+        w_smooth[k] = w_filt[k] + c_w * (w_smooth[k + 1] - w_pred[k + 1])
+        pw_smooth[k] = max(1e-12, pw_filt[k] + (c_w ** 2) * (pw_smooth[k + 1] - pw_pred[k + 1]))
+
+    phase_smooth = np.unwrap(np.arctan2(np.sin(np.linspace(0, 2 * math.pi, n)),
+                                        np.cos(np.linspace(0, 2 * math.pi, n))))
+
+    return {
+        "smoothed_mass_gev": m_smooth,
+        "smoothed_mass_std_gev": np.sqrt(p_smooth),
+        "smoothed_mwir_um": w_smooth,
+        "smoothed_mwir_std_um": np.sqrt(pw_smooth),
+        "smoothed_phase_rad": phase_smooth,
+    }
+
+
+def run_simulation(
+    steps: int = 80,
+    target_mass_gev: float = DM_THRESHOLD_GEV,
+    kp: float = 0.28,
+    ki: float = 0.04,
+    kd: float = 0.06,
+    em_coupling: float = 0.5,
+    qd_radius_nm: float = 3.2,
+    impulse_step: int = -1,
+    impulse_amp: float = 0.0,
+    sample_true_mass_g: float = 25.0,
+    lattice_type: str = "quartz_sio2",
+    weathering_index: float = 0.0,
+    time_dilation: float = DEFAULT_TIME_DILATION,
+    cadence_hz: float = DEFAULT_CADENCE_HZ,
+    dm_matter_fraction: float = DEFAULT_DM_MATTER_FRACTION,
+    seed: int = 2026,
+) -> dict[str, Any]:
+    """
+    Runs a multi-equation simulation step loop with PID control, Brus confinement,
+    85/15 partitioned gravitational weighting, cymatic & frequency alignment,
+    multi-sensor diagnostics, and RTS smoothing.
+    """
+    rng = np.random.default_rng(seed)
+    n_steps = max(4, int(steps))
+    preset = _resolve_preset(lattice_type)
+
+    has_lattice = bool(preset["has_crystal_lattice"])
+    base_order = float(preset["structural_order"])
+    w_idx = float(np.clip(weathering_index, 0.0, 1.0))
+    effective_order = (
+        max(0.0, base_order * (1.0 - 0.65 * w_idx))
+        if has_lattice
+        else max(0.0, base_order * (1.0 - 0.5 * w_idx))
+    )
+
+    em_active = bool(preset["em_interactive"]) and (abs(float(em_coupling)) > 1e-6)
+    effective_em = float(em_coupling) if em_active else 0.0
+
+    grav_partition = partitioned_gravitational_coupling(dm_matter_fraction=dm_matter_fraction)
+    channel_weight = grav_partition["f_baryon"] if em_active else grav_partition["f_dm"]
+    grav_diag = newtonian_potential_and_accel(
+        mass_gev=target_mass_gev,
+        radius_m=1e-9,
+        dm_matter_fraction=dm_matter_fraction,
+        em_active=em_active,
+    )
+
+    confinement_ev = brus_confinement_energy_ev(qd_radius_nm)
+    gr_clock = einstein_gr_clock_factor(target_mass_gev)
+    alcubierre_f = alcubierre_shape_profile(r_norm=0.5, sigma=3.0, r_bubble=1.0)
+    dilation_ratio = max(1.0, float(time_dilation))
+
+    mass_state = np.zeros(n_steps, dtype=float)
+    z_mass = np.zeros(n_steps, dtype=float)
+    z_mwir = np.zeros(n_steps, dtype=float)
+    pid_deltas = np.zeros(n_steps, dtype=float)
+    aligned_omega = np.zeros(n_steps, dtype=float)
+    spec_snr = np.zeros(n_steps, dtype=float)
+
+    current_mass = max(1.0, float(target_mass_gev) * 0.65)
+    integral_err = 0.0
+    prev_err = float(target_mass_gev) - current_mass
+    omega_a = 1.0
+    omega_b = 1.0 + 0.05 * (confinement_ev - 2.4)
+
+    base_mwir = float(preset["base_mwir_um"])
+    base_swir = float(preset["base_swir_um"])
+    n_index = float(preset["refractive_index"]) if em_active else 1.0
+    density_g_cm3 = float(preset["density_g_cm3"]) if em_active else 0.0
+
+    for t in range(n_steps):
+        err = float(target_mass_gev) - current_mass
+        integral_err = float(np.clip(integral_err + err, -50.0, 50.0))
+        deriv_err = err - prev_err
+        prev_err = err
+
+        cym_val = cymatic_modal_response(t, cadence_hz=cadence_hz, mode_n=3, structural_order=effective_order)
+        dirac_spike = float(impulse_amp) if (t == int(impulse_step)) else 0.0
+
+        partition_mod = 0.5 + 0.5 * channel_weight
+        control = (
+            (kp * err + ki * integral_err + kd * deriv_err)
+            * gr_clock
+            * partition_mod
+            / math.sqrt(dilation_ratio)
+        )
+        pid_deltas[t] = control + dirac_spike
+
+        current_mass = max(0.05, current_mass + control + dirac_spike + 0.02 * cym_val * effective_em)
+        mass_state[t] = current_mass
+
+        omega_a = oscillator_frequency_alignment(omega_a, omega_b, coupling=0.25)
+        aligned_omega[t] = omega_a
+
+        if em_active:
+            obs_noise_m = rng.normal(0.0, 0.25 + 0.35 * w_idx)
+            obs_noise_w = rng.normal(0.0, 0.015 + 0.025 * w_idx)
+            z_mass[t] = current_mass + obs_noise_m
+            z_mwir[t] = base_mwir + 0.002 * (current_mass - float(target_mass_gev)) + 0.04 * w_idx + obs_noise_w
+            spec_snr[t] = max(
+                1.0,
+                28.0 * effective_em * (0.4 + 0.6 * effective_order) * (1.0 - 0.5 * w_idx) + rng.normal(0.0, 0.8),
+            )
+        else:
+            z_mass[t] = current_mass + rng.normal(0.0, 0.15)
+            z_mwir[t] = base_mwir + rng.normal(0.0, 0.002)
+            spec_snr[t] = 0.0
+
+    smoothed = kalman_and_rts_smooth(z_mass, z_mwir)
+    final_mass = float(smoothed["smoothed_mass_gev"][-1])
+    dist_to_threshold = float(final_mass - DM_THRESHOLD_GEV)
+
+    buoyancy_measurable = bool(em_active and density_g_cm3 > 0.0)
+    water_buoyancy_loss_g = (
+        float(sample_true_mass_g * (1.0 / max(0.5, density_g_cm3))) if buoyancy_measurable else 0.0
+    )
+    air_buoyancy_loss_g = float(0.0012 * water_buoyancy_loss_g) if buoyancy_measurable else 0.0
+
+    lidar_range_m = 12.5 + (0.04 * (n_index - 1.0) if em_active else 0.0)
+    swir_band_um = base_swir + (0.03 * w_idx if em_active else 0.0)
+
+    return {
+        "lattice_type": lattice_type,
+        "category": preset["category"],
+        "has_crystal_lattice": has_lattice,
+        "structural_order": effective_order,
+        "em_coupling": effective_em,
+        "gravitational_partition": grav_partition,
+        "channel_gravity_weight": channel_weight,
+        "newtonian_channel_diag": grav_diag,
+        "time_dilation_ratio": f"1:{int(round(dilation_ratio))}",
+        "cadence_hz": float(cadence_hz),
+        "brus_confinement_ev": confinement_ev,
+        "gr_clock_factor": gr_clock,
+        "alcubierre_shape_f": alcubierre_f,
+        "mass_state_gev": mass_state,
+        "pid_deltas": pid_deltas,
+        "aligned_omega": aligned_omega,
+        "spec_snr": spec_snr,
+        "smoothed_mass_gev": smoothed["smoothed_mass_gev"],
+        "smoothed_mass_std_gev": smoothed["smoothed_mass_std_gev"],
+        "smoothed_mwir_um": smoothed["smoothed_mwir_um"],
+        "smoothed_mwir_std_um": smoothed["smoothed_mwir_std_um"],
+        "smoothed_phase_rad": smoothed["smoothed_phase_rad"],
+        "threshold_and_lattice_diag": {
+            "threshold_gev": DM_THRESHOLD_GEV,
+            "final_smoothed_mass_gev": final_mass,
+            "distance_to_threshold_gev": dist_to_threshold,
+            "direct_em_optical_signature": em_active,
+            "refractive_index": n_index,
+            "swir_band_um": swir_band_um,
+            "lidar_range_m": lidar_range_m,
+        },
+        "weighing_summary": {
+            "sample_true_mass_g": float(sample_true_mass_g),
+            "buoyancy_measurable": buoyancy_measurable,
+            "air_buoyancy_loss_g": air_buoyancy_loss_g,
+            "water_buoyancy_loss_g": water_buoyancy_loss_g,
+        },
+        "cern_constraint": cern_higgs_constraint_check(final_mass, effective_em),
+    }
+
+
+def sample_gains_for_radius(qd_radius_nm: float, weights: np.ndarray,
+                            sigma: float = 0.0,
+                            rng: np.random.Generator | None = None) -> tuple[float, float, float, float, float]:
+    """Maps quantum-dot radius (nm) and weight matrix `W` to PID gains."""
+    if rng is None:
+        rng = np.random.default_rng(0)
+    r_feat = np.array([1.0, float(qd_radius_nm) / 5.0, math.exp(-float(qd_radius_nm) / 4.0)], dtype=float)
+    raw = weights @ r_feat
+    kp = float(np.clip(0.25 + 0.15 * math.tanh(raw[0]) + rng.normal(0.0, sigma), 0.02, 1.5))
+    ki = float(np.clip(0.03 + 0.03 * math.tanh(raw[1]) + rng.normal(0.0, sigma), 0.001, 0.5))
+    kd = float(np.clip(0.05 + 0.04 * math.tanh(raw[2]) + rng.normal(0.0, sigma), 0.005, 0.8))
+    return kp, ki, kd, kp, ki
+
+
+def train_radius_adaptive_pid_rl(episodes: int = 80, steps: int = 40,
+                                 target_mass_gev: float = DM_THRESHOLD_GEV,
+                                 time_dilation: float = DEFAULT_TIME_DILATION,
+                                 dm_matter_fraction: float = DEFAULT_DM_MATTER_FRACTION,
+                                 seed: int = 99) -> dict[str, Any]:
+    """Lightweight evolutionary/REINFORCE-style gain trainer over QD radii."""
+    rng = np.random.default_rng(seed)
+    w = np.zeros((3, 3), dtype=float)
+    best_reward = -1e18
+    best_w = w.copy()
+    radii = [1.8, 2.5, 3.2, 4.5, 6.0]
+
+    for ep in range(max(1, int(episodes))):
+        noise = rng.normal(0.0, 0.25, size=w.shape)
+        cand_w = w + noise
+        total_reward = 0.0
+        for r_nm in radii:
+            kp, ki, kd, _, _ = sample_gains_for_radius(r_nm, cand_w, sigma=0.0, rng=rng)
+            sim = run_simulation(
+                steps=steps,
+                target_mass_gev=target_mass_gev,
+                kp=kp,
+                ki=ki,
+                kd=kd,
+                em_coupling=0.0,
+                qd_radius_nm=r_nm,
+                lattice_type="dark_sector_non_em",
+                time_dilation=time_dilation,
+                dm_matter_fraction=dm_matter_fraction,
+                seed=seed + ep,
+            )
+            err = float(np.mean(np.abs(sim["smoothed_mass_gev"] - float(target_mass_gev))))
+            eff = float(np.mean(np.abs(sim["pid_deltas"])))
+            total_reward += -(err + 0.1 * eff)
+        avg_r = total_reward / len(radii)
+        if avg_r > best_reward:
+            best_reward = avg_r
+            best_w = cand_w.copy()
+            w = cand_w.copy()
+
+    return {"W": best_w, "best_reward": best_reward}
+
+
+def isolate_silent_passenger_probe(
+    steps: int = 200,
+    probe_step: int = 100,
+    probe_amplitude_gev: float = 4.0,
+    qd_radius_nm: float = 3.2,
+    time_dilation: float = DEFAULT_TIME_DILATION,
+    dm_matter_fraction: float = DEFAULT_DM_MATTER_FRACTION,
+    seed: int = 2026,
+) -> dict[str, Any]:
+    """
+    Runs a targeted impulse probe on `dark_sector_non_em` (`em_coupling=0.0`)
+    under 1:`time_dilation` and evaluates smoothed mass, threshold margin to
+    31.7 GeV, RTS uncertainties, and quiet direct-EM sensor channels.
+    """
+    sim = run_simulation(
+        steps=steps,
+        target_mass_gev=DM_THRESHOLD_GEV,
+        em_coupling=0.0,
+        qd_radius_nm=qd_radius_nm,
+        impulse_step=probe_step,
+        impulse_amp=probe_amplitude_gev,
+        lattice_type="dark_sector_non_em",
+        weathering_index=0.0,
+        time_dilation=time_dilation,
+        dm_matter_fraction=dm_matter_fraction,
+        seed=seed,
+    )
+
+    pre_idx = max(0, min(steps - 1, probe_step - 1))
+    post_idx = max(0, min(steps - 1, probe_step))
+    final_idx = steps - 1
+
+    smoothed_m = sim["smoothed_mass_gev"]
+    smoothed_m_std = sim["smoothed_mass_std_gev"]
+    smoothed_mwir = sim["smoothed_mwir_um"]
+    smoothed_mwir_std = sim["smoothed_mwir_std_um"]
+
+    return {
+        "scenario_tag": "silent_non_em_impulse_probe",
+        "time_dilation_ratio": sim["time_dilation_ratio"],
+        "lattice_type": sim["lattice_type"],
+        "has_crystal_lattice": sim["has_crystal_lattice"],
+        "gravitational_partition": sim["gravitational_partition"],
+        "direct_em_optical_signature": sim["threshold_and_lattice_diag"]["direct_em_optical_signature"],
+        "buoyancy_measurable": sim["weighing_summary"]["buoyancy_measurable"],
+        "pre_probe_mass_gev": (float(smoothed_m[pre_idx]), float(smoothed_m_std[pre_idx])),
+        "post_probe_mass_gev": (float(smoothed_m[post_idx]), float(smoothed_m_std[post_idx])),
+        "final_smoothed_mass_gev": (float(smoothed_m[final_idx]), float(smoothed_m_std[final_idx])),
+        "final_distance_to_31_7_gev": float(smoothed_m[final_idx] - DM_THRESHOLD_GEV),
+        "final_sigma_from_31_7_gev": float(
+            (smoothed_m[final_idx] - DM_THRESHOLD_GEV) / max(smoothed_m_std[final_idx], 1e-6)
+        ),
+        "final_smoothed_mwir_um": (float(smoothed_mwir[final_idx]), float(smoothed_mwir_std[final_idx])),
+        "final_spec_snr": float(sim["spec_snr"][final_idx]),
+    }
+
+
+def interaction_profile_summary(substance_key: str, portal_coupling: float = 0.02) -> dict[str, Any]:
+    """Summarizes EM, weak, nuclear, and optical/buoyancy observability for a preset."""
+    if substance_key in NEUTRAL_AND_NON_EM_PRESETS:
+        p = NEUTRAL_AND_NON_EM_PRESETS[substance_key]
+        em_act = bool(p["em_interactive"])
+        weak_act = bool(p["weak_interactive"])
+        nuc_act = bool(p["nuclear_interactive"])
+        cat = p["category"]
+        has_lat = bool(p["has_crystal_lattice"])
+        order = float(p["structural_order"])
+    else:
+        p = LATTICE_PRESETS.get(substance_key, LATTICE_PRESETS["quartz_sio2"])
+        em_act = bool(p["em_interactive"])
+        weak_act = em_act
+        nuc_act = em_act
+        cat = p["category"]
+        has_lat = bool(p["has_crystal_lattice"])
+        order = float(p["structural_order"])
+
+    return {
+        "substance": substance_key,
+        "category": cat,
+        "has_crystal_lattice": has_lat,
+        "structural_order": order,
+        "em_interactive": em_act,
+        "weak_interactive": weak_act,
+        "nuclear_interactive": nuc_act,
+        "portal_coupling": float(portal_coupling),
+        "direct_optical_em_signal": em_act,
+        "direct_buoyancy_signal": em_act,
+    }
+
+
+def compare_em_neutral_regimes(
+    steps: int = 40,
+    qd_radius_nm: float = 3.2,
+    time_dilation: float = DEFAULT_TIME_DILATION,
+    dm_matter_fraction: float = DEFAULT_DM_MATTER_FRACTION,
+    seed: int = 2026,
+) -> list[dict[str, Any]]:
+    """
+    Runs a side-by-side comparison across glass (EM-active amorphous),
+    neutrino_weak_neutral, neutron_nuclear_neutral, and dark_sector_non_em
+    under 1:`time_dilation` with partitioned gravitational weighting.
+    """
+    rl_res = train_radius_adaptive_pid_rl(
+        episodes=120,
+        steps=steps,
+        target_mass_gev=DM_THRESHOLD_GEV,
+        time_dilation=time_dilation,
+        dm_matter_fraction=dm_matter_fraction,
+        seed=99,
+    )
+    kp_e, ki_e, kd_e, _, _ = sample_gains_for_radius(
+        qd_radius_nm, rl_res["W"], sigma=0.0, rng=np.random.default_rng(7)
+    )
+
+    targets = [
+        ("glass_amorphous", 0.5, 0.25),
+        ("neutrino_weak_neutral", 0.0, 0.0),
+        ("neutron_nuclear_neutral", 0.0, 0.0),
+        ("dark_sector_non_em", 0.0, 0.0),
+    ]
+
+    results: list[dict[str, Any]] = []
+    for sub_key, em_c, w_idx in targets:
+        sim_key = sub_key if sub_key in LATTICE_PRESETS else "dark_sector_non_em"
+        s = run_simulation(
+            steps=steps,
+            target_mass_gev=DM_THRESHOLD_GEV,
+            kp=kp_e,
+            ki=ki_e,
+            kd=kd_e,
+            em_coupling=em_c,
+            qd_radius_nm=qd_radius_nm,
+            lattice_type=sim_key,
+            weathering_index=w_idx,
+            time_dilation=time_dilation,
+            dm_matter_fraction=dm_matter_fraction,
+            seed=seed,
+        )
+        profile = interaction_profile_summary(sub_key)
+        td = s["threshold_and_lattice_diag"]
+
+        results.append({
+            "substance": sub_key,
+            "profile": profile,
+            "channel_gravity_weight": s["channel_gravity_weight"],
+            "smoothed_mass_gev": float(s["smoothed_mass_gev"][-1]),
+            "smoothed_mass_std_gev": float(s["smoothed_mass_std_gev"][-1]),
+            "distance_to_31_7_gev": float(td["distance_to_threshold_gev"]),
+            "smoothed_mwir_um": float(s["smoothed_mwir_um"][-1]),
+            "smoothed_mwir_std_um": float(s["smoothed_mwir_std_um"][-1]),
+            "direct_optical_em_signal": profile["direct_optical_em_signal"],
+            "direct_buoyancy_signal": profile["direct_buoyancy_signal"],
+        })
+
+    return results
+
+
+def pcb_routing_diagnostic(sim_out: dict[str, Any]) -> dict[str, Any]:
+    """
+    Experimental routing proxy separating internal state/control fluctuations
+    and RTS uncertainty from direct EM/optical observability.
+    """
+    smoothed_m = np.asarray(sim_out["smoothed_mass_gev"], dtype=float)
+    smoothed_m_std = np.asarray(sim_out["smoothed_mass_std_gev"], dtype=float)
+    smoothed_mwir_std = np.asarray(sim_out["smoothed_mwir_std_um"], dtype=float)
+    pid_deltas = np.asarray(sim_out["pid_deltas"], dtype=float)
+
+    return {
+        "analogy_mode": "theoretical_pcb_routing_proxy",
+        "physically_confirmed_as_law": False,
+        "lattice_type": sim_out["lattice_type"],
+        "time_dilation_ratio": sim_out["time_dilation_ratio"],
+        "gravitational_partition": sim_out.get("gravitational_partition"),
+        "mass_fluctuation_span_gev": float(np.max(smoothed_m) - np.min(smoothed_m)),
+        "mean_control_step_gev": float(np.mean(np.abs(pid_deltas))),
+        "final_smoothed_mass_gev": (float(smoothed_m[-1]), float(smoothed_m_std[-1])),
+        "final_smoothed_mwir_std_um": float(smoothed_mwir_std[-1]),
+        "direct_em_signal_present": bool(sim_out["threshold_and_lattice_diag"]["direct_em_optical_signature"]),
+    }
+
+
+def sweep_non_em_mass_density(
+    density_multipliers: tuple[float, ...] = (0.25, 0.5, 1.0, 2.0, 4.0),
+    steps: int = 40,
+    qd_radius_nm: float = 3.2,
+    time_dilation: float = DEFAULT_TIME_DILATION,
+    dm_matter_fraction: float = DEFAULT_DM_MATTER_FRACTION,
+    seed: int = 2026,
+) -> list[dict[str, Any]]:
+    """
+    Sweeps mass/density scaling across a non-EM state (`dark_sector_non_em`,
+    `em_coupling=0.0`) under 1:`time_dilation` with partitioned gravitational
+    weighting (`dm_matter_fraction`), tracking distance to 31.7 GeV and RTS
+    smoothed mass/MWIR uncertainties.
+    """
+    grav_partition = partitioned_gravitational_coupling(dm_matter_fraction=dm_matter_fraction)
+    rows: list[dict[str, Any]] = []
+    for idx, mult in enumerate(density_multipliers):
+        scaled_target_gev = DM_THRESHOLD_GEV * float(mult)
+        sim = run_simulation(
+            steps=steps,
+            target_mass_gev=scaled_target_gev,
+            em_coupling=0.0,
+            qd_radius_nm=qd_radius_nm,
+            sample_true_mass_g=25.0 * float(mult),
+            lattice_type="dark_sector_non_em",
+            weathering_index=0.0,
+            time_dilation=time_dilation,
+            dm_matter_fraction=dm_matter_fraction,
+            seed=seed + idx,
+        )
+        td = sim["threshold_and_lattice_diag"]
+        final_m = float(sim["smoothed_mass_gev"][-1])
+        final_m_std = float(sim["smoothed_mass_std_gev"][-1])
+        final_mwir = float(sim["smoothed_mwir_um"][-1])
+        final_mwir_std = float(sim["smoothed_mwir_std_um"][-1])
+
+        rows.append({
+            "density_multiplier": float(mult),
+            "target_mass_gev": scaled_target_gev,
+            "f_dm": grav_partition["f_dm"],
+            "f_baryon": grav_partition["f_baryon"],
+            "G_dm_share": grav_partition["G_dm_share"],
+            "smoothed_mass_gev": final_m,
+            "smoothed_mass_std_gev": final_m_std,
+            "distance_to_31_7_gev": float(final_m - DM_THRESHOLD_GEV),
+            "sigma_from_31_7_gev": float((final_m - DM_THRESHOLD_GEV) / max(final_m_std, 1e-6)),
+            "smoothed_mwir_um": final_mwir,
+            "smoothed_mwir_std_um": final_mwir_std,
+            "direct_em_optical_signature": td["direct_em_optical_signature"],
+        })
+    return rows
+
+
+def simulate_cosmogenesis_k_planck_scaling(
+    base_nodes: int = MEGA_CIRCUIT_NODES,
+    universal_node_equivalent: int = 144_000_000,
+    k_exponent: float = UNIVERSAL_SCALING_K,
+    base_length_m: float = 1e-15,
+    planck_length_m: float = PLANCK_LENGTH_M,
+    steps: int = 40,
+    qd_radius_nm: float = 3.2,
+    time_dilation: float = DEFAULT_TIME_DILATION,
+    dm_matter_fraction: float = DEFAULT_DM_MATTER_FRACTION,
+    seed: int = 2026,
+) -> dict[str, Any]:
+    """
+    Experimental scenario: scales from `base_nodes` (default 144,000) with
+    `k_exponent` (default 0.666) across `COSMOGENESIS_STAGES`, incorporates
+    the `dm_matter_fraction` (0.85) gravitational partition, and expresses
+    each stage's characteristic length scale in units of `planck_length_m`.
+    Kept explicitly as an experimental model, not an established physical law.
+    """
+    base_n = max(1, int(base_nodes))
+    univ_n = max(base_n, int(universal_node_equivalent))
+    k_val = float(k_exponent)
+    lp_m = float(planck_length_m)
+    grav_partition = partitioned_gravitational_coupling(dm_matter_fraction=dm_matter_fraction)
+    node_scale_factor = (float(univ_n) / float(base_n)) ** k_val
+
+    stage_rows: list[dict[str, Any]] = []
+    for idx, st in enumerate(COSMOGENESIS_STAGES):
+        a_val = float(st["scale_factor_a"])
+        delta_val = float(st["overdensity_delta"])
+        stage_factor = node_scale_factor * (1.0 + 0.05 * math.log1p(delta_val))
+
+        stage_length_m = float(base_length_m) * (a_val ** k_val)
+        length_in_planck_units = stage_length_m / lp_m
+
+        sim = run_simulation(
+            steps=steps,
+            target_mass_gev=DM_THRESHOLD_GEV,
+            em_coupling=0.0,
+            qd_radius_nm=qd_radius_nm,
+            lattice_type="dark_sector_non_em",
+            weathering_index=0.0,
+            time_dilation=time_dilation,
+            dm_matter_fraction=dm_matter_fraction,
+            seed=seed + idx,
+        )
+        td = sim["threshold_and_lattice_diag"]
+        final_m = float(sim["smoothed_mass_gev"][-1])
+        final_m_std = float(sim["smoothed_mass_std_gev"][-1])
+        final_mwir = float(sim["smoothed_mwir_um"][-1])
+        final_mwir_std = float(sim["smoothed_mwir_std_um"][-1])
+
+        stage_rows.append({
+            "stage": st["stage"],
+            "scale_factor_a": a_val,
+            "overdensity_delta": delta_val,
+            "stage_length_m": stage_length_m,
+            "length_over_planck_length": length_in_planck_units,
+            "log10_planck_ratio": math.log10(max(length_in_planck_units, 1e-300)),
+            "k_scaled_proxy": final_m * stage_factor * grav_partition["f_dm"],
+            "smoothed_mass_gev": final_m,
+            "smoothed_mass_std_gev": final_m_std,
+            "distance_to_31_7_gev": float(td["distance_to_threshold_gev"]),
+            "smoothed_mwir_um": final_mwir,
+            "smoothed_mwir_std_um": final_mwir_std,
+            "direct_em_optical_signature": td["direct_em_optical_signature"],
+        })
+
+    return {
+        "hypothesis_tag": "cosmogenesis_144k_k0666_planck_experimental_proxy",
+        "physically_confirmed_as_law": False,
+        "planck_length_m": lp_m,
+        "gravitational_partition": grav_partition,
+        "base_nodes": base_n,
+        "universal_node_equivalent": univ_n,
+        "k_exponent": k_val,
+        "base_k_multiplier": node_scale_factor,
+        "stages": stage_rows,
+    }
+
 
 try:
     import em_sand_bench
@@ -27,7 +867,7 @@ except ImportError:
 # ReportLab Graphics Engine & Multi-Pass Flowable Protection
 from reportlab.lib.pagesizes import letter
 from reportlab.lib import colors
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, KeepTogether, PageBreak
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, KeepTogether
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import inch
 
@@ -37,7 +877,7 @@ from reportlab.lib.units import inch
 NVIDIA_KEY = os.getenv("NVIDIA_API_KEY")
 NVIDIA_ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions"
 PRIMARY_NIM_MODEL = os.getenv("PRIMARY_NIM_MODEL", "nvidia/nemotron-3-ultra-550b-a55b")
-SECONDARY_NIM_MODEL = os.getenv("SECONDARY_NIM_MODEL", "meta/llama-3.3-70b-instruct")
+SECONDARY_NIM_MODEL = os.getenv("SECONDARY_NIM_MODEL", "nvidia/nemotron-3-super-120b-a12b")
 TERTIARY_COMPLETION_MODEL = os.getenv("TERTIARY_COMPLETION_MODEL", "openai/gpt-oss-20b")
 QUATERNARY_SYNTHESIS_MODEL = os.getenv("QUATERNARY_SYNTHESIS_MODEL", "google/gemma-4-31b-it")
 
@@ -152,13 +992,6 @@ STRICT FORMATTING RULES:
 
 # ==============================================================================
 # UGPE & LDOW Multi-Regime Diagnostic & State-Overwrite Engine
-# Updated across all 6 governance audit reports:
-#   1. Manifold Projection (Pi_apex) & projection_distance tracking
-#   2. Dynamic Horizon Integrand (S_Omega) evolution over u in [0, tau_horizon]
-#   3. Active Effective Mass (m_eff) in Newtonian balance with fallback guard
-#   4. Fixed Dimension (D <= 6) & strict [0, 1] pre/post-LDOW bounds
-#   5. Bifurcated LDOW gains (alpha_drift, alpha_collapse) & precedence gate
-#   6. Signed curvature coupling (C_Q) with smooth tanh saturation
 # ==============================================================================
 def sigmoid(z: float) -> float:
     """Numerically stable logistic sigmoid."""
@@ -193,7 +1026,7 @@ class EngineConfig:
     dynamic_horizon: bool = True
     horizon_steps: int = 100
     omega_dither: float = 2.0 * math.pi
-    beta_dither: float = 0.0666  # 0.1 * k_scaling
+    beta_dither: float = 0.0666
     gamma_prce: float = 0.666
     delta_prce: float = 0.25
     lambda_tti: float = 0.15
@@ -213,13 +1046,13 @@ class EngineConfig:
     s_scale: float = 10.0
     alpha_e: float = 0.5
 
-    # Quantum curvature stage parameters (signed modulation + tanh saturation)
+    # Quantum curvature stage parameters
     r_ref: float = 10.0
     beta_q: float = 0.6
     beta_phi: float = 0.4
     w_kappa: float = 0.5
     eta_q: float = 0.35
-    cq_gamma_scale: float = 0.99  # Saturation bound = k_scaling * cq_gamma_scale
+    cq_gamma_scale: float = 0.99
 
     # LDOW thresholds, bifurcated gains & overwrite damping
     tau_ugpe: float = 0.45
@@ -235,51 +1068,36 @@ class EngineConfig:
 
 @dataclass
 class SystemTelemetry:
-    # Operational factors
     nodes: float
     protocols: float
     filters: float
     time_space_eff: float
     bottlenecks: float
     corruption: float
-
-    # Thermodynamic telemetry
     p_cool: float
     decoherence_gamma: float
     c_ctl: float
-
-    # Symbolic synthesis inputs
-    logos_sum: float          # Sum(Node_i * Angel_i)
-    resistance_sum: float     # Sum(Demon_j * Sin_j)
+    logos_sum: float
+    resistance_sum: float
     church_factor: float
     t_decay: float
     s_frag: float
-
-    # Trajectory / Sovereign outcome inputs
     uesp: float
     prce: float
     friction_bd: float
     tti: float
     delta_sr: float
     tau_horizon: float = 1.0
-
-    # Newton stage inputs
     m_eff: float = 1.0
     m_nominal: float = 1.0
     f_drive: float = 10.0
     f_drag: float = 2.0
     grad_v_pot: float = 1.0
     velocity: float = 1.5
-
-    # Einstein stage inputs
     ricci_scalar_e: float = 0.5
     trace_stress_energy: float = 0.48
-
-    # Quantum curvature inputs
     ricci_scalar_q: float = 1.2
     gamma_phase: float = 0.15
-
-    # State vector & drift
     state_vec: List[float] = field(default_factory=lambda: [0.6, 0.5, 0.4, 0.7])
     target_vec: List[float] = field(default_factory=lambda: [0.9, 0.9, 0.9, 0.9])
     base_drift: float = 0.2
@@ -315,7 +1133,6 @@ class UGPELDOWEngine:
         state_vec: List[float],
         target_vec: List[float],
     ) -> Tuple[List[float], List[float]]:
-        """Enforces fixed dimension D <= max_dim and [0, 1] component bounds."""
         c = self.cfg
         if not state_vec or not target_vec:
             raise ValueError("state_vec and target_vec must be non-empty.")
@@ -334,10 +1151,6 @@ class UGPELDOWEngine:
         return bounded_state, bounded_target
 
     def project_pi_apex(self, vec: List[float]) -> Tuple[List[float], float]:
-        """
-        Explicit projection operator Pi_apex onto bounded manifold [0, 1]^D.
-        Returns (projected_vec, l2_projection_distance).
-        """
         projected = [max(0.0, min(1.0, float(x))) for x in vec]
         dist_sq = sum((float(orig) - proj) ** 2 for orig, proj in zip(vec, projected))
         return projected, math.sqrt(dist_sq)
@@ -360,10 +1173,6 @@ class UGPELDOWEngine:
         return max(0.0, ratio_1 * ratio_2)
 
     def compute_sovereign_outcome(self, tel: SystemTelemetry, steps: int | None = None) -> float:
-        """
-        Integrates S_Omega over u in [0, tau_horizon]. When dynamic_horizon is enabled,
-        evolves UESP(u), PRCE(u), TTI(u), B_d(u), and Delta_S_r(u) along the horizon.
-        """
         c = self.cfg
         tau = max(0.0, tel.tau_horizon)
         if tau == 0.0:
@@ -404,10 +1213,6 @@ class UGPELDOWEngine:
         return total
 
     def compute_newton_stage(self, tel: SystemTelemetry) -> Tuple[float, float, float]:
-        """
-        Computes Newtonian stability factor using active m_eff as inertial denominator
-        with positive-mass guard and fallback to m_nominal.
-        """
         c = self.cfg
         m_nom = tel.m_nominal if (math.isfinite(tel.m_nominal) and tel.m_nominal > c.eps) else 1.0
         if math.isfinite(tel.m_eff) and tel.m_eff > c.eps:
@@ -430,7 +1235,6 @@ class UGPELDOWEngine:
         return math.exp(-c.alpha_e * (residual / (c.s_scale + c.eps)))
 
     def compute_quantum_curvature_stage(self, tel: SystemTelemetry) -> Tuple[float, float]:
-        """Preserves signed kappa_Q for chirality while bounding C_Q via smooth tanh saturation."""
         c = self.cfg
         arg = c.beta_q * (tel.ricci_scalar_q / (c.r_ref + c.eps)) + c.beta_phi * tel.gamma_phase
         kappa_q = math.tanh(arg)
@@ -551,10 +1355,9 @@ class UGPELDOWEngine:
 
 def run_em_sand_benchmark_bridge(title: str, prompt_text: str) -> dict:
     """Runs em_sand_bench simulation and silent-passenger probe without altering existing flows."""
-    if not HAS_EM_SAND_BENCH:
-        return {"available": False, "lattice_type": "quartz_sio2"}
+    bench_mod = em_sand_bench if (HAS_EM_SAND_BENCH and em_sand_bench is not None) else globals()
 
-    combined = f"{title} {prompt_text}".lower()
+    combined = f"{title} {prompt_text[:500]}".lower()
     chosen_lattice = os.getenv("EM_LATTICE_TYPE")
     if not chosen_lattice:
         if "dark" in combined or "non-em" in combined or "neutrino" in combined:
@@ -574,22 +1377,22 @@ def run_em_sand_benchmark_bridge(title: str, prompt_text: str) -> dict:
     chosen_em = float(os.getenv("EM_COUPLING", default_em))
     chosen_weathering = float(os.getenv("EM_WEATHERING_INDEX", 0.15))
 
-    sim_out = em_sand_bench.run_simulation(
+    sim_out = bench_mod.run_simulation(
         steps=40,
-        target_mass_gev=em_sand_bench.DM_THRESHOLD_GEV,
+        target_mass_gev=bench_mod.DM_THRESHOLD_GEV,
         em_coupling=chosen_em,
         qd_radius_nm=3.2,
         lattice_type=chosen_lattice,
         weathering_index=chosen_weathering,
-        time_dilation=em_sand_bench.DEFAULT_TIME_DILATION,
-        cadence_hz=em_sand_bench.DEFAULT_CADENCE_HZ,
+        time_dilation=bench_mod.DEFAULT_TIME_DILATION,
+        cadence_hz=bench_mod.DEFAULT_CADENCE_HZ,
     )
-    probe_out = em_sand_bench.isolate_silent_passenger_probe(
+    probe_out = bench_mod.isolate_silent_passenger_probe(
         steps=80,
         probe_step=40,
         probe_amplitude_gev=4.0,
         qd_radius_nm=3.2,
-        time_dilation=em_sand_bench.DEFAULT_TIME_DILATION,
+        time_dilation=bench_mod.DEFAULT_TIME_DILATION,
     )
     td = sim_out["threshold_and_lattice_diag"]
     return {
@@ -726,57 +1529,43 @@ class UnifiedHeuristicEngine:
     def __init__(self, goal_vector, covariance_matrix, target_distribution, k_constant=0.666, max_threshold=12.0):
         self.goal = np.array(goal_vector, dtype=float)
         self.sigma = np.array(covariance_matrix, dtype=float)
-        
-        # Precompute inverse covariance matrix with small diagonal regularization for numerical stability
         self.sigma_inv = np.linalg.inv(self.sigma + np.eye(self.sigma.shape[0]) * 1e-5)
-        
-        # Normalize target probability distribution (Q)
+
         self.q_dist = np.array(target_distribution, dtype=float)
         self.q_dist /= np.sum(self.q_dist)
-        
+
         self.k = float(k_constant)
         self.max_threshold = float(max_threshold)
-        # Critical collapse boundary scaled by K = 0.666
         self.d_crit = self.k * self.max_threshold
 
     def compute_euclidean(self, state: np.ndarray) -> float:
-        """Tier 1: Latent spatial bridge (Linear Earth-standard distance)."""
         return float(np.linalg.norm(self.goal - state))
 
     def compute_mahalanobis(self, state: np.ndarray) -> float:
-        """Tier 2: Covariance-adjusted distance accounting for feature correlation."""
         diff = self.goal - state
         val = np.dot(diff.T, np.dot(self.sigma_inv, diff))
         return float(np.sqrt(max(0.0, val)))
 
     def compute_kl_divergence(self, p_distribution: list) -> float:
-        """Tier 3: Information divergence between current belief state P and goal Q."""
         p = np.array(p_distribution, dtype=float)
-        p /= np.sum(p) # Normalize P
-        
-        # Clip values with epsilon to avoid division by zero or log(0)
+        p /= np.sum(p)
+
         eps = 1e-10
         p = np.clip(p, eps, 1.0)
         q = np.clip(self.q_dist, eps, 1.0)
-        
+
         return float(np.sum(p * np.log(p / q)))
 
     def evaluate_shadow_clone(self, clone_id: int, state_vector: list, p_distribution: list) -> dict:
         state = np.array(state_vector, dtype=float)
-        
-        # 1. Calculate individual heuristic components
+
         h_euc = self.compute_euclidean(state)
         h_mah = self.compute_mahalanobis(state)
         h_kl = self.compute_kl_divergence(p_distribution)
-        
-        # 2. Combine into a unified composite heuristic score 
-        # (Balancing geometric distance, feature covariance, and information entropy)
+
         raw_heuristic = (0.35 * h_euc) + (0.45 * h_mah) + (0.20 * h_kl)
-        
-        # 3. Apply the K = 0.666 universal scaling constant for strict admissibility
         h_scaled = self.k * raw_heuristic
-        
-        # 4. Poof Diagnostic Trigger
+
         if h_scaled > self.d_crit or np.isinf(h_kl) or np.isnan(h_scaled):
             return {
                 "clone_id": clone_id,
@@ -795,8 +1584,7 @@ class UnifiedHeuristicEngine:
 
 
 def get_ddpg_clone_policy(prompt_text: str) -> list:
-    """Executes policy verification seeded by prompt signature."""
-    prompt_sig = sum(ord(c) for c in prompt_text)
+    prompt_sig = sum(ord(c) for c in prompt_text[:2000])
     if os.path.exists(ONNX_MODEL_PATH):
         try:
             session = ort.InferenceSession(ONNX_MODEL_PATH, providers=["CPUExecutionProvider"])
@@ -817,11 +1605,6 @@ def execute_sentinel_clone_loop(
     simd_vec: list,
     total_ephemeral_clones: int = EPHEMERAL_SWARM_COUNT
 ) -> dict:
-    """
-    Executes the UnifiedHeuristicEngine across 200 shadow clones.
-    Straightforward paths pass via direct state validation; anomalous exceptions
-    trigger the UnifiedHeuristicEngine poof protocol.
-    """
     np.random.seed(42)
     goal_vec = [1.0, 0.8, -0.5, 1.2]
     cov_matrix = [
@@ -831,7 +1614,7 @@ def execute_sentinel_clone_loop(
         [0.0, 0.1, 0.2, 1.9]
     ]
     target_prob_dist = [0.4, 0.3, 0.2, 0.1]
-    
+
     engine = UnifiedHeuristicEngine(
         goal_vector=goal_vec,
         covariance_matrix=cov_matrix,
@@ -842,7 +1625,6 @@ def execute_sentinel_clone_loop(
 
     poofed_clones = 0
     surviving_clones = 0
-    sample_poof_log = None
 
     accepted = [
         {"name": "Sentinel_Tactical", "lens": "Operational Velocity & Execution Readiness", "confidence": 0.95, "critic": 0.10, "margin": 0.15},
@@ -854,17 +1636,15 @@ def execute_sentinel_clone_loop(
     for i in range(1, total_ephemeral_clones + 1):
         simulated_state = goal_vec + np.random.normal(0, 3.5, size=4)
         simulated_prob_dist = np.random.dirichlet(np.ones(4))
-        
+
         result = engine.evaluate_shadow_clone(
             clone_id=i,
             state_vector=simulated_state,
             p_distribution=simulated_prob_dist
         )
-        
+
         if result["status"] == "POOF":
             poofed_clones += 1
-            if sample_poof_log is None:
-                sample_poof_log = result
             if len(dispelled) < 5:
                 dispelled.append({
                     "name": f"Clone_{i}_Heuristic",
@@ -880,7 +1660,11 @@ def execute_sentinel_clone_loop(
     k_const = 0.666
     g_const = 9.80665
 
-    requires_physics = any(kw in (title + prompt_text).lower() for kw in ["physics", "quantum", "vacuum", "gravitational", "energy", "cosmogenesis", "astrophysics", "speed"])
+    sample_text = f"{title} {prompt_text[:1000]}".lower()
+    requires_physics = any(
+        kw in sample_text
+        for kw in ["physics", "quantum", "vacuum", "gravitational", "energy", "cosmogenesis", "astrophysics", "speed"]
+    )
     ugpe_metric = None
     ldow_metric = None
     if requires_physics:
@@ -910,7 +1694,6 @@ def execute_sentinel_clone_loop(
 
 
 def _trim_incomplete_tail(text: str) -> str:
-    """Removes a trailing truncated line or unclosed code fence so continuations join cleanly."""
     cleaned = text.rstrip()
     if not cleaned:
         return ""
@@ -929,7 +1712,6 @@ def _trim_incomplete_tail(text: str) -> str:
 
 
 def _is_report_complete(text: str) -> bool:
-    """Verifies Section 5 is present AND ends with a complete verdict/checklist line."""
     stripped = text.strip()
     if not stripped:
         return False
@@ -945,7 +1727,6 @@ def _is_report_complete(text: str) -> bool:
 
 
 def _finalize_report_closure(text: str, title: str, sim_data: dict) -> str:
-    """Ensures every generated report ends cleanly with Section 5 intact and no partial lines."""
     cleaned = _trim_incomplete_tail(text).replace("[AUDIT_REPORT_COMPLETE]", "").rstrip()
     if not re.search(r'(?im)^#+\s*5[\.\:]?\s+.*(verdict|checklist|ruling|conclusion)', cleaned):
         cleaned += (
@@ -960,10 +1741,6 @@ def _finalize_report_closure(text: str, title: str, sim_data: dict) -> str:
 
 
 def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, prior_memories: list) -> str:
-    """
-    Multi-model iterative completion engine: Cascades across models, appends continuations
-    when a model truncates at token limits, and verifies Section 5 closure before returning.
-    """
     endpoint = os.getenv("NVIDIA_ENDPOINT", NVIDIA_ENDPOINT)
     api_key = os.getenv("NVIDIA_API_KEY", NVIDIA_KEY)
 
@@ -1007,9 +1784,11 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
             f"- LDOW Overwrite Ratio: {sim_data['ldow_metric']}\n"
         )
 
+    bounded_prompt = prompt_text if len(prompt_text) <= 4000 else (prompt_text[:4000] + "\n...[truncated for prompt context]")
+
     base_user_prompt = (
         f"SUBJECT TITLE: {title}\n"
-        f"PROPOSITION / BUSINESS OBJECTIVE: {prompt_text}\n\n"
+        f"PROPOSITION / BUSINESS OBJECTIVE: {bounded_prompt}\n\n"
         f"=== ENTERPRISE AUDIT TELEMETRY & GOVERNANCE DATA ===\n"
         f"- Evaluation Scenarios Probed: {sim_data['swarm_total']} Probes via UnifiedHeuristicEngine\n"
         f"- Audit Consensus: {sim_data['swarm_passed']} Validated / {sim_data['swarm_dispelled']} Pruned (Pass Rate: {sim_data['swarm_survival_rate']}%)\n"
@@ -1017,7 +1796,7 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
         f"- Validated Governance Streams:\n{accepted_str}\n"
         f"- Isolated Exceptions (Poofed):\n{dispelled_str}\n"
         f"{ugpe_ldow_str}{em_bench_str}{physics_str}\n"
-        f"INSTRUCTION: Deliver a comprehensive, rigorous corporate governance and feasibility audit report for '{title}' and '{prompt_text}'. Ensure exhaustive completeness so that all sections (Executive Findings, First-Principles Mechanics/Cosmogenesis, Execution Protocol, Risk Matrix, and Final Verdict) are fully fleshed out with professional corporate language and NIST sensor annotations in brackets. End the completed report with [AUDIT_REPORT_COMPLETE]."
+        f"INSTRUCTION: Deliver a comprehensive, rigorous corporate governance and feasibility audit report for '{title}'. Ensure all 5 sections are complete with formal corporate language and NIST sensor annotations in brackets. End with [AUDIT_REPORT_COMPLETE]."
     )
 
     models_to_cascade = [
@@ -1034,7 +1813,7 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
     }
 
     session = requests.Session()
-    retries = Retry(total=2, backoff_factor=1.5, status_forcelist=[429, 500, 502, 503, 504], raise_on_status=False)
+    retries = Retry(total=1, backoff_factor=1.0, status_forcelist=[429, 500, 502, 503, 504], raise_on_status=False)
     session.mount("https://", HTTPAdapter(max_retries=retries))
 
     accumulated_content = ""
@@ -1061,12 +1840,12 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
                     {"role": "user", "content": user_msg}
                 ],
                 "temperature": 0.25,
-                "max_tokens": 4096
+                "max_tokens": 3072
             }
-            response = session.post(endpoint, headers=headers, json=payload, timeout=(10, 180))
+            response = session.post(endpoint, headers=headers, json=payload, timeout=(10, 60))
             if response.status_code == 200:
-                choice = response.json()["choices"][0]
-                content = choice["message"]["content"].strip()
+                choice = response.json().get("choices", [{}])[0]
+                content = (choice.get("message", {}).get("content") or "").strip()
                 finish_reason = choice.get("finish_reason", "")
                 if content:
                     if not accumulated_content:
@@ -1075,8 +1854,10 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
                         trimmed_prefix = _trim_incomplete_tail(accumulated_content)
                         accumulated_content = f"{trimmed_prefix}\n\n{content}".strip()
 
-                if finish_reason != "length" and _is_report_complete(accumulated_content):
-                    break
+                    if finish_reason != "length" and _is_report_complete(accumulated_content):
+                        break
+            else:
+                print(f"[WARN] Model {model_name} returned HTTP {response.status_code}")
         except Exception as e:
             print(f"[WARN] Model {model_name} invocation failed: {e}")
 
@@ -1087,7 +1868,7 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
 
 
 def generate_local_corporate_fallback(title: str, prompt_text: str, sim_data: dict) -> str:
-    """Offline robust corporate fallback ensuring zero data shortage."""
+    """Offline robust corporate fallback with safe bounded proposition summary."""
     table_rows = [
         "| Operational Dimension | Corporate Assessment Focus | Evaluated Metric & Confidence | Governance Status |",
         "| --- | --- | --- | --- |",
@@ -1105,12 +1886,14 @@ def generate_local_corporate_fallback(title: str, prompt_text: str, sim_data: di
     if sim_data["requires_physics"]:
         physics_section = (
             "\n## 2.1 Unified Grand Prophetic Equation & Dimensional Overwrite Breakdown ([Sentinel_Analyst])\n"
-            f"- Universal Scaling Constant ($k$): 0.666\n"
-            f"- Earth Gravity Constant ($g$): 9.80665 m/s^2\n"
+            f"- Universal Scaling Constant (k): 0.666\n"
+            f"- Earth Gravity Constant (g): 9.80665 m/s^2\n"
             f"- UGPE Evaluated Flux: {sim_data['ugpe_metric']}\n"
             f"- LDOW Overwrite Index: {sim_data['ldow_metric']}\n"
             "The physical system parameters are governed strictly by known fundamental constants without arbitrary inflation.\n"
         )
+
+    prop_summary = prompt_text if len(prompt_text) <= 800 else (prompt_text[:800] + f"... [truncated {len(prompt_text) - 800} chars]")
 
     return "\n".join([
         f"# ENTERPRISE GOVERNANCE & FEASIBILITY REPORT: {title.upper()}",
@@ -1119,7 +1902,7 @@ def generate_local_corporate_fallback(title: str, prompt_text: str, sim_data: di
         f"**Objective Benchmark**: Enterprise Viability | Evaluated Probes: {sim_data['swarm_total']} | Consensus Pass Rate: {sim_data['swarm_survival_rate']}%",
         "",
         "## 1. EXECUTIVE FINDINGS & OPERATIONAL TELEMETRY ASSESSMENT ([Sentinel_Tactical])",
-        f"**Business Proposition**: {prompt_text}",
+        f"**Business Proposition**: {prop_summary}",
         f"An exhaustive enterprise audit evaluating **{sim_data['swarm_total']} operational scenarios** via UnifiedHeuristicEngine confirms that '{title}' achieves a **{sim_data['swarm_survival_rate']}% validation rate**. Standard heuristics successfully processed straight-forward execution vectors without unnecessary computational overhead:",
         "",
         *table_rows,
@@ -1147,11 +1930,24 @@ def generate_local_corporate_fallback(title: str, prompt_text: str, sim_data: di
     ])
 
 # ==============================================================================
-# 3. Full-Width ReportLab PDF Generator (Multi-Pass Flowable Protection)
+# 3. Full-Width ReportLab PDF Generator (Splittable Flowables)
 # ==============================================================================
+def _break_long_tokens(text: str, chunk_len: int = 72) -> str:
+    """Inserts spaces inside unbreakable long tokens so ReportLab wraps cleanly."""
+    parts = re.split(r'(\s+)', text)
+    out = []
+    for tok in parts:
+        if not tok or tok.isspace() or len(tok) <= chunk_len:
+            out.append(tok)
+        else:
+            out.append(" ".join(tok[i:i + chunk_len] for i in range(0, len(tok), chunk_len)))
+    return "".join(out)
+
+
 def sanitize_text(text: str) -> str:
     text = html.unescape(text)
     text = re.sub(r'</?(para|font|code)[^>]*>', '', text, flags=re.IGNORECASE)
+    text = _break_long_tokens(text, chunk_len=72)
     bold_tokens, italic_tokens, code_tokens = [], [], []
     text = re.sub(r'`([^`]+)`', lambda m: (code_tokens.append(m.group(1)) or f"__C_{len(code_tokens)-1}__"), text)
     text = re.sub(r'\*\*(.*?)\*\*', lambda m: (bold_tokens.append(m.group(1)) or f"__B_{len(bold_tokens)-1}__"), text)
@@ -1165,6 +1961,7 @@ def sanitize_text(text: str) -> str:
         text = text.replace(f"__C_{i}__", f"<font face='Courier'>{escape(c)}</font>")
     return text
 
+
 def safe_p(text: str, style) -> Paragraph:
     cleaned = sanitize_text(text)
     try:
@@ -1172,13 +1969,15 @@ def safe_p(text: str, style) -> Paragraph:
     except Exception:
         return Paragraph(re.sub(r'[&<>]', '', cleaned), style)
 
+
 def parse_markdown_to_story(text: str, story: list, styles: dict):
     lines = text.split('\n')
     usable_width = 7.0 * inch
     table_buffer = []
     code_buffer = []
     in_code_block = False
-    max_code_lines_per_block = 35
+    max_code_lines_per_block = 25
+    max_line_chars = 600
 
     def flush_table():
         nonlocal table_buffer
@@ -1192,7 +1991,7 @@ def parse_markdown_to_story(text: str, story: list, styles: dict):
             cols = [c.strip() for c in tbl_line.strip('|').split('|')]
             if any(cols):
                 cell_style = styles['TableHeader'] if row_idx == 0 else styles['TableCell']
-                rows.append([safe_p(c, cell_style) for c in cols])
+                rows.append([safe_p(c[:300], cell_style) for c in cols])
                 row_idx += 1
         if rows:
             num_cols = max(len(r) for r in rows)
@@ -1225,19 +2024,15 @@ def parse_markdown_to_story(text: str, story: list, styles: dict):
         nonlocal code_buffer
         if not code_buffer:
             return
-        # Chunk code lines so a single table row never exceeds page frame height
         for idx in range(0, len(code_buffer), max_code_lines_per_block):
             chunk = code_buffer[idx:idx + max_code_lines_per_block]
-            escaped_code = "<br/>".join(escape(cl).replace(" ", "&nbsp;") for cl in chunk)
-            p = Paragraph(escaped_code, styles['CodeBlock'])
-            t = Table([[p]], colWidths=[usable_width])
-            t.setStyle(TableStyle([
-                ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#F1F8E9')),
-                ('BOX', (0, 0), (-1, -1), 0.6, colors.HexColor('#80CBC4')),
-                ('PADDING', (0, 0), (-1, -1), 6)
-            ]))
+            wrapped_lines = []
+            for cl in chunk:
+                cl_bounded = _break_long_tokens(cl[:140], chunk_len=70)
+                wrapped_lines.append(escape(cl_bounded).replace(" ", "&nbsp;"))
+            p = Paragraph("<br/>".join(wrapped_lines), styles['CodeBlock'])
             story.append(Spacer(1, 4))
-            story.append(t)
+            story.append(p)
             story.append(Spacer(1, 6))
         code_buffer = []
 
@@ -1266,31 +2061,24 @@ def parse_markdown_to_story(text: str, story: list, styles: dict):
         if not line:
             continue
 
-        if line.startswith('# '):
-            story.append(KeepTogether([Spacer(1, 8), safe_p(line[2:], styles['H1']), Spacer(1, 4)]))
-        elif line.startswith('## '):
-            story.append(KeepTogether([Spacer(1, 6), safe_p(line[3:], styles['H2']), Spacer(1, 3)]))
-        elif line.startswith('### ') or line.startswith('#### '):
-            h_text = re.sub(r'^#+\s*', '', line).strip()
-            story.append(KeepTogether([Spacer(1, 4), safe_p(h_text, styles['H3']), Spacer(1, 2)]))
-        elif line.startswith('- ') or line.startswith('* '):
-            p = safe_p(f"• {line[2:]}", styles['Bullet'])
-            t = Table([[p]], colWidths=[usable_width])
-            t.setStyle(TableStyle([('LEFTPADDING', (0, 0), (-1, -1), 8), ('RIGHTPADDING', (0, 0), (-1, -1), 0)]))
-            story.append(t)
-            story.append(Spacer(1, 2))
-        elif re.match(r'^\d+\.\s', line):
-            p = safe_p(line, styles['Bullet'])
-            t = Table([[p]], colWidths=[usable_width])
-            t.setStyle(TableStyle([('LEFTPADDING', (0, 0), (-1, -1), 8), ('RIGHTPADDING', (0, 0), (-1, -1), 0)]))
-            story.append(t)
-            story.append(Spacer(1, 2))
-        else:
-            p = safe_p(line, styles['Body'])
-            t = Table([[p]], colWidths=[usable_width])
-            t.setStyle(TableStyle([('LEFTPADDING', (0, 0), (-1, -1), 0), ('RIGHTPADDING', (0, 0), (-1, -1), 0)]))
-            story.append(t)
-            story.append(Spacer(1, 3))
+        for start_i in range(0, len(line), max_line_chars):
+            seg = line[start_i:start_i + max_line_chars]
+            if start_i == 0 and line.startswith('# '):
+                story.append(KeepTogether([Spacer(1, 8), safe_p(seg[2:], styles['H1']), Spacer(1, 4)]))
+            elif start_i == 0 and line.startswith('## '):
+                story.append(KeepTogether([Spacer(1, 6), safe_p(seg[3:], styles['H2']), Spacer(1, 3)]))
+            elif start_i == 0 and (line.startswith('### ') or line.startswith('#### ')):
+                h_text = re.sub(r'^#+\s*', '', seg).strip()
+                story.append(KeepTogether([Spacer(1, 4), safe_p(h_text, styles['H3']), Spacer(1, 2)]))
+            elif start_i == 0 and (line.startswith('- ') or line.startswith('* ')):
+                story.append(safe_p(f"• {seg[2:]}", styles['Bullet']))
+                story.append(Spacer(1, 2))
+            elif start_i == 0 and re.match(r'^\d+\.\s', line):
+                story.append(safe_p(seg, styles['Bullet']))
+                story.append(Spacer(1, 2))
+            else:
+                story.append(safe_p(seg, styles['Body']))
+                story.append(Spacer(1, 3))
 
     flush_table()
     flush_code()
@@ -1308,10 +2096,10 @@ def generate_pdf_artifact(filename: str, title: str, content: str, session_id: s
         'H2': ParagraphStyle('H2', fontName='Helvetica-Bold', fontSize=10, leading=13, textColor=colors.HexColor('#00796B'), keepWithNext=True),
         'H3': ParagraphStyle('H3', fontName='Helvetica-Bold', fontSize=9.2, leading=12, textColor=colors.HexColor('#00897B'), keepWithNext=True),
         'Body': ParagraphStyle('Body', fontName='Helvetica', fontSize=8.5, leading=11.5, textColor=colors.HexColor('#222222'), wordWrap='CJK'),
-        'Bullet': ParagraphStyle('Bullet', fontName='Helvetica', fontSize=8.5, leading=11.5, textColor=colors.HexColor('#222222'), wordWrap='CJK'),
+        'Bullet': ParagraphStyle('Bullet', fontName='Helvetica', fontSize=8.5, leading=11.5, leftIndent=10, textColor=colors.HexColor('#222222'), wordWrap='CJK'),
         'TableHeader': ParagraphStyle('TableHeader', fontName='Helvetica-Bold', fontSize=8, leading=10, textColor=colors.HexColor('#FFFFFF'), wordWrap='CJK'),
         'TableCell': ParagraphStyle('TableCell', fontName='Helvetica', fontSize=7.5, leading=9.8, textColor=colors.HexColor('#111111'), wordWrap='CJK'),
-        'CodeBlock': ParagraphStyle('CodeBlock', fontName='Courier', fontSize=7.5, leading=9.5, textColor=colors.HexColor('#004D40')),
+        'CodeBlock': ParagraphStyle('CodeBlock', fontName='Courier', fontSize=7.5, leading=9.5, textColor=colors.HexColor('#004D40'), backColor=colors.HexColor('#F1F8E9')),
     }
 
     story = []
@@ -1339,7 +2127,7 @@ def generate_pdf_artifact(filename: str, title: str, content: str, session_id: s
     story.append(manifest_box)
     story.append(Spacer(1, 14))
 
-    story.append(safe_p(f"ENTERPRISE GOVERNANCE REPORT: {title}", styles['Title']))
+    story.append(safe_p(f"ENTERPRISE GOVERNANCE REPORT: {title[:160]}", styles['Title']))
     story.append(Spacer(1, 8))
 
     parse_markdown_to_story(content, story, styles)
@@ -1349,7 +2137,7 @@ def generate_pdf_artifact(filename: str, title: str, content: str, session_id: s
 # 4. Main Execution Entry
 # ==============================================================================
 def process_and_run(title: str, issue_text: str):
-    combined_context = f"{title} :: {issue_text}"
+    combined_context = f"{title} :: {issue_text[:2000]}"
     session_id = uesp_quantum_core.generate_ecta_session_id(combined_context)
 
     seed_vec = [float((ord(combined_context[i % len(combined_context)]) % 19) + 1) * 0.5 for i in range(8)]
@@ -1368,7 +2156,7 @@ def process_and_run(title: str, issue_text: str):
     prior_memories = vector_store.recall_prior_context(n_results=2)
     report_content = query_nvidia_nim_iterative(title, issue_text, sim_data, prior_memories)
 
-    vector_store.trap_information(session_id, [f"Governance Audit Subject: {title}\n{report_content[:1200]}"])
+    vector_store.trap_information(session_id, [f"Governance Audit Subject: {title[:120]}\n{report_content[:1200]}"])
 
     pdf_filename = f"Report_{session_id[:16]}.pdf"
     generate_pdf_artifact(pdf_filename, title, report_content, session_id)
@@ -1407,7 +2195,7 @@ def process_and_run(title: str, issue_text: str):
                     f"<a href='{media_source_url}' target='_blank'>📥 Download Full PDF Artifact</a>"
                 )
                 post_payload = {
-                    "title": f"Governance Report: {title}",
+                    "title": f"Governance Report: {title[:160]}",
                     "content": wp_body,
                     "status": "publish",
                     "featured_media": media_id
