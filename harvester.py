@@ -602,8 +602,8 @@ def run_em_sand_benchmark_bridge(title: str, prompt_text: str) -> dict:
     if not HAS_EM_SAND_BENCH:
         return {"available": False, "lattice_type": "quartz_sio2"}
 
-    combined = f"{title} {prompt_text[:500]}".lower()
-    chosen_lattice = (os.getenv("EM_LATTICE_TYPE") or "").strip()
+    combined = f"{title} {prompt_text}".lower()
+    chosen_lattice = os.getenv("EM_LATTICE_TYPE")
     if not chosen_lattice:
         if "dark" in combined or "non-em" in combined or "neutrino" in combined:
             chosen_lattice = "dark_sector_non_em"
@@ -844,7 +844,7 @@ class UnifiedHeuristicEngine:
 
 def get_ddpg_clone_policy(prompt_text: str) -> list:
     """Executes policy verification seeded by prompt signature."""
-    prompt_sig = sum(ord(c) for c in prompt_text[:2000])
+    prompt_sig = sum(ord(c) for c in prompt_text)
     if os.path.exists(ONNX_MODEL_PATH):
         try:
             session = ort.InferenceSession(ONNX_MODEL_PATH, providers=["CPUExecutionProvider"])
@@ -928,7 +928,7 @@ def execute_sentinel_clone_loop(
     k_const = 0.666
     g_const = 9.80665
 
-    requires_physics = any(kw in (title + prompt_text[:1000]).lower() for kw in ["physics", "quantum", "vacuum", "gravitational", "energy", "cosmogenesis", "astrophysics", "speed"])
+    requires_physics = any(kw in (title + prompt_text).lower() for kw in ["physics", "quantum", "vacuum", "gravitational", "energy", "cosmogenesis", "astrophysics", "speed"])
     ugpe_metric = None
     ldow_metric = None
     if requires_physics:
@@ -1055,11 +1055,9 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
             f"- LDOW Overwrite Ratio: {sim_data['ldow_metric']}\n"
         )
 
-    bounded_prompt = prompt_text if len(prompt_text) <= 2500 else (prompt_text[:2500] + f"\n...[truncated {len(prompt_text) - 2500} chars]")
-
     base_user_prompt = (
         f"SUBJECT TITLE: {title}\n"
-        f"PROPOSITION / BUSINESS OBJECTIVE: {bounded_prompt}\n\n"
+        f"PROPOSITION / BUSINESS OBJECTIVE: {prompt_text}\n\n"
         f"=== ENTERPRISE AUDIT TELEMETRY & GOVERNANCE DATA ===\n"
         f"- Evaluation Scenarios Probed: {sim_data['swarm_total']} Probes via UnifiedHeuristicEngine\n"
         f"- Audit Consensus: {sim_data['swarm_passed']} Validated / {sim_data['swarm_dispelled']} Pruned (Pass Rate: {sim_data['swarm_survival_rate']}%)\n"
@@ -1067,7 +1065,7 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
         f"- Validated Governance Streams:\n{accepted_str}\n"
         f"- Isolated Exceptions (Poofed):\n{dispelled_str}\n"
         f"{ugpe_ldow_str}{em_bench_str}{physics_str}\n"
-        f"INSTRUCTION: Deliver a comprehensive, rigorous corporate governance and feasibility audit report for '{title}'. Ensure exhaustive completeness so that all sections (Executive Findings, First-Principles Mechanics/Cosmogenesis, Execution Protocol, Risk Matrix, and Final Verdict) are fully fleshed out with professional corporate language and NIST sensor annotations in brackets. End the completed report with [AUDIT_REPORT_COMPLETE]."
+        f"INSTRUCTION: Deliver a comprehensive, rigorous corporate governance and feasibility audit report for '{title}' and '{prompt_text}'. Ensure exhaustive completeness so that all sections (Executive Findings, First-Principles Mechanics/Cosmogenesis, Execution Protocol, Risk Matrix, and Final Verdict) are fully fleshed out with professional corporate language and NIST sensor annotations in brackets. End the completed report with [AUDIT_REPORT_COMPLETE]."
     )
 
     models_to_cascade = [
@@ -1084,7 +1082,7 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
     }
 
     session = requests.Session()
-    retries = Retry(total=1, backoff_factor=1.0, status_forcelist=[429, 500, 502, 503, 504], raise_on_status=False)
+    retries = Retry(total=2, backoff_factor=1.5, status_forcelist=[429, 500, 502, 503, 504], raise_on_status=False)
     session.mount("https://", HTTPAdapter(max_retries=retries))
 
     accumulated_content = ""
@@ -1111,9 +1109,9 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
                     {"role": "user", "content": user_msg}
                 ],
                 "temperature": 0.25,
-                "max_tokens": 3072
+                "max_tokens": 4096
             }
-            response = session.post(endpoint, headers=headers, json=payload, timeout=(10, 75))
+            response = session.post(endpoint, headers=headers, json=payload, timeout=(10, 180))
             if response.status_code == 200:
                 choice = response.json()["choices"][0]
                 content = choice["message"]["content"].strip()
@@ -1127,8 +1125,6 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
 
                 if finish_reason != "length" and _is_report_complete(accumulated_content):
                     break
-            else:
-                print(f"[WARN] Model {model_name} returned HTTP {response.status_code}")
         except Exception as e:
             print(f"[WARN] Model {model_name} invocation failed: {e}")
 
@@ -1164,8 +1160,6 @@ def generate_local_corporate_fallback(title: str, prompt_text: str, sim_data: di
             "The physical system parameters are governed strictly by known fundamental constants without arbitrary inflation.\n"
         )
 
-    prop_summary = prompt_text if len(prompt_text) <= 800 else (prompt_text[:800] + f"... [truncated {len(prompt_text) - 800} chars]")
-
     return "\n".join([
         f"# ENTERPRISE GOVERNANCE & FEASIBILITY REPORT: {title.upper()}",
         "**Classification**: EXECUTIVE STRATEGIC GOVERNANCE // TIER-1 COMPLIANCE",
@@ -1173,7 +1167,7 @@ def generate_local_corporate_fallback(title: str, prompt_text: str, sim_data: di
         f"**Objective Benchmark**: Enterprise Viability | Evaluated Probes: {sim_data['swarm_total']} | Consensus Pass Rate: {sim_data['swarm_survival_rate']}%",
         "",
         "## 1. EXECUTIVE FINDINGS & OPERATIONAL TELEMETRY ASSESSMENT ([Sentinel_Tactical])",
-        f"**Business Proposition**: {prop_summary}",
+        f"**Business Proposition**: {prompt_text}",
         f"An exhaustive enterprise audit evaluating **{sim_data['swarm_total']} operational scenarios** via UnifiedHeuristicEngine confirms that '{title}' achieves a **{sim_data['swarm_survival_rate']}% validation rate**. Standard heuristics successfully processed straight-forward execution vectors without unnecessary computational overhead:",
         "",
         *table_rows,
@@ -1203,22 +1197,9 @@ def generate_local_corporate_fallback(title: str, prompt_text: str, sim_data: di
 # ==============================================================================
 # 3. Full-Width ReportLab PDF Generator (Multi-Pass Flowable Protection)
 # ==============================================================================
-def _break_long_tokens(text: str, chunk_len: int = 68) -> str:
-    """Inserts spaces into long unbreakable tokens so ReportLab wraps cleanly."""
-    parts = re.split(r'(\s+)', text)
-    out = []
-    for tok in parts:
-        if not tok or tok.isspace() or len(tok) <= chunk_len:
-            out.append(tok)
-        else:
-            out.append(" ".join(tok[i:i + chunk_len] for i in range(0, len(tok), chunk_len)))
-    return "".join(out)
-
-
 def sanitize_text(text: str) -> str:
     text = html.unescape(text)
     text = re.sub(r'</?(para|font|code)[^>]*>', '', text, flags=re.IGNORECASE)
-    text = _break_long_tokens(text, chunk_len=68)
     bold_tokens, italic_tokens, code_tokens = [], [], []
     text = re.sub(r'`([^`]+)`', lambda m: (code_tokens.append(m.group(1)) or f"__C_{len(code_tokens)-1}__"), text)
     text = re.sub(r'\*\*(.*?)\*\*', lambda m: (bold_tokens.append(m.group(1)) or f"__B_{len(bold_tokens)-1}__"), text)
@@ -1232,7 +1213,6 @@ def sanitize_text(text: str) -> str:
         text = text.replace(f"__C_{i}__", f"<font face='Courier'>{escape(c)}</font>")
     return text
 
-
 def safe_p(text: str, style) -> Paragraph:
     cleaned = sanitize_text(text)
     try:
@@ -1240,15 +1220,13 @@ def safe_p(text: str, style) -> Paragraph:
     except Exception:
         return Paragraph(re.sub(r'[&<>]', '', cleaned), style)
 
-
 def parse_markdown_to_story(text: str, story: list, styles: dict):
     lines = text.split('\n')
     usable_width = 7.0 * inch
     table_buffer = []
     code_buffer = []
     in_code_block = False
-    max_code_lines_per_block = 30
-    max_line_chars = 650
+    max_code_lines_per_block = 35
 
     def flush_table():
         nonlocal table_buffer
@@ -1262,7 +1240,7 @@ def parse_markdown_to_story(text: str, story: list, styles: dict):
             cols = [c.strip() for c in tbl_line.strip('|').split('|')]
             if any(cols):
                 cell_style = styles['TableHeader'] if row_idx == 0 else styles['TableCell']
-                rows.append([safe_p(c[:300], cell_style) for c in cols])
+                rows.append([safe_p(c, cell_style) for c in cols])
                 row_idx += 1
         if rows:
             num_cols = max(len(r) for r in rows)
@@ -1295,16 +1273,19 @@ def parse_markdown_to_story(text: str, story: list, styles: dict):
         nonlocal code_buffer
         if not code_buffer:
             return
-        # Split code lines into small blocks so no block ever exceeds page frame height
+        # Chunk code lines so a single table row never exceeds page frame height
         for idx in range(0, len(code_buffer), max_code_lines_per_block):
             chunk = code_buffer[idx:idx + max_code_lines_per_block]
-            wrapped_lines = []
-            for cl in chunk:
-                cl_bounded = _break_long_tokens(cl[:140], chunk_len=68)
-                wrapped_lines.append(escape(cl_bounded).replace(" ", "&nbsp;"))
-            p = Paragraph("<br/>".join(wrapped_lines), styles['CodeBlock'])
+            escaped_code = "<br/>".join(escape(cl).replace(" ", "&nbsp;") for cl in chunk)
+            p = Paragraph(escaped_code, styles['CodeBlock'])
+            t = Table([[p]], colWidths=[usable_width])
+            t.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#F1F8E9')),
+                ('BOX', (0, 0), (-1, -1), 0.6, colors.HexColor('#80CBC4')),
+                ('PADDING', (0, 0), (-1, -1), 6)
+            ]))
             story.append(Spacer(1, 4))
-            story.append(p)
+            story.append(t)
             story.append(Spacer(1, 6))
         code_buffer = []
 
@@ -1333,24 +1314,31 @@ def parse_markdown_to_story(text: str, story: list, styles: dict):
         if not line:
             continue
 
-        for start_i in range(0, len(line), max_line_chars):
-            seg = line[start_i:start_i + max_line_chars]
-            if start_i == 0 and line.startswith('# '):
-                story.append(KeepTogether([Spacer(1, 8), safe_p(seg[2:], styles['H1']), Spacer(1, 4)]))
-            elif start_i == 0 and line.startswith('## '):
-                story.append(KeepTogether([Spacer(1, 6), safe_p(seg[3:], styles['H2']), Spacer(1, 3)]))
-            elif start_i == 0 and (line.startswith('### ') or line.startswith('#### ')):
-                h_text = re.sub(r'^#+\s*', '', seg).strip()
-                story.append(KeepTogether([Spacer(1, 4), safe_p(h_text, styles['H3']), Spacer(1, 2)]))
-            elif start_i == 0 and (line.startswith('- ') or line.startswith('* ')):
-                story.append(safe_p(f"• {seg[2:]}", styles['Bullet']))
-                story.append(Spacer(1, 2))
-            elif start_i == 0 and re.match(r'^\d+\.\s', line):
-                story.append(safe_p(seg, styles['Bullet']))
-                story.append(Spacer(1, 2))
-            else:
-                story.append(safe_p(seg, styles['Body']))
-                story.append(Spacer(1, 3))
+        if line.startswith('# '):
+            story.append(KeepTogether([Spacer(1, 8), safe_p(line[2:], styles['H1']), Spacer(1, 4)]))
+        elif line.startswith('## '):
+            story.append(KeepTogether([Spacer(1, 6), safe_p(line[3:], styles['H2']), Spacer(1, 3)]))
+        elif line.startswith('### ') or line.startswith('#### '):
+            h_text = re.sub(r'^#+\s*', '', line).strip()
+            story.append(KeepTogether([Spacer(1, 4), safe_p(h_text, styles['H3']), Spacer(1, 2)]))
+        elif line.startswith('- ') or line.startswith('* '):
+            p = safe_p(f"• {line[2:]}", styles['Bullet'])
+            t = Table([[p]], colWidths=[usable_width])
+            t.setStyle(TableStyle([('LEFTPADDING', (0, 0), (-1, -1), 8), ('RIGHTPADDING', (0, 0), (-1, -1), 0)]))
+            story.append(t)
+            story.append(Spacer(1, 2))
+        elif re.match(r'^\d+\.\s', line):
+            p = safe_p(line, styles['Bullet'])
+            t = Table([[p]], colWidths=[usable_width])
+            t.setStyle(TableStyle([('LEFTPADDING', (0, 0), (-1, -1), 8), ('RIGHTPADDING', (0, 0), (-1, -1), 0)]))
+            story.append(t)
+            story.append(Spacer(1, 2))
+        else:
+            p = safe_p(line, styles['Body'])
+            t = Table([[p]], colWidths=[usable_width])
+            t.setStyle(TableStyle([('LEFTPADDING', (0, 0), (-1, -1), 0), ('RIGHTPADDING', (0, 0), (-1, -1), 0)]))
+            story.append(t)
+            story.append(Spacer(1, 3))
 
     flush_table()
     flush_code()
@@ -1368,10 +1356,10 @@ def generate_pdf_artifact(filename: str, title: str, content: str, session_id: s
         'H2': ParagraphStyle('H2', fontName='Helvetica-Bold', fontSize=10, leading=13, textColor=colors.HexColor('#00796B'), keepWithNext=True),
         'H3': ParagraphStyle('H3', fontName='Helvetica-Bold', fontSize=9.2, leading=12, textColor=colors.HexColor('#00897B'), keepWithNext=True),
         'Body': ParagraphStyle('Body', fontName='Helvetica', fontSize=8.5, leading=11.5, textColor=colors.HexColor('#222222'), wordWrap='CJK'),
-        'Bullet': ParagraphStyle('Bullet', fontName='Helvetica', fontSize=8.5, leading=11.5, leftIndent=10, textColor=colors.HexColor('#222222'), wordWrap='CJK'),
+        'Bullet': ParagraphStyle('Bullet', fontName='Helvetica', fontSize=8.5, leading=11.5, textColor=colors.HexColor('#222222'), wordWrap='CJK'),
         'TableHeader': ParagraphStyle('TableHeader', fontName='Helvetica-Bold', fontSize=8, leading=10, textColor=colors.HexColor('#FFFFFF'), wordWrap='CJK'),
         'TableCell': ParagraphStyle('TableCell', fontName='Helvetica', fontSize=7.5, leading=9.8, textColor=colors.HexColor('#111111'), wordWrap='CJK'),
-        'CodeBlock': ParagraphStyle('CodeBlock', fontName='Courier', fontSize=7.5, leading=9.5, textColor=colors.HexColor('#004D40'), backColor=colors.HexColor('#F1F8E9')),
+        'CodeBlock': ParagraphStyle('CodeBlock', fontName='Courier', fontSize=7.5, leading=9.5, textColor=colors.HexColor('#004D40')),
     }
 
     story = []
@@ -1399,7 +1387,7 @@ def generate_pdf_artifact(filename: str, title: str, content: str, session_id: s
     story.append(manifest_box)
     story.append(Spacer(1, 14))
 
-    story.append(safe_p(f"ENTERPRISE GOVERNANCE REPORT: {title[:160]}", styles['Title']))
+    story.append(safe_p(f"ENTERPRISE GOVERNANCE REPORT: {title}", styles['Title']))
     story.append(Spacer(1, 8))
 
     parse_markdown_to_story(content, story, styles)
@@ -1409,7 +1397,7 @@ def generate_pdf_artifact(filename: str, title: str, content: str, session_id: s
 # 4. Main Execution Entry
 # ==============================================================================
 def process_and_run(title: str, issue_text: str):
-    combined_context = f"{title} :: {issue_text[:2000]}"
+    combined_context = f"{title} :: {issue_text}"
     session_id = uesp_quantum_core.generate_ecta_session_id(combined_context)
 
     seed_vec = [float((ord(combined_context[i % len(combined_context)]) % 19) + 1) * 0.5 for i in range(8)]
@@ -1428,7 +1416,7 @@ def process_and_run(title: str, issue_text: str):
     prior_memories = vector_store.recall_prior_context(n_results=2)
     report_content = query_nvidia_nim_iterative(title, issue_text, sim_data, prior_memories)
 
-    vector_store.trap_information(session_id, [f"Governance Audit Subject: {title[:120]}\n{report_content[:1200]}"])
+    vector_store.trap_information(session_id, [f"Governance Audit Subject: {title}\n{report_content[:1200]}"])
 
     pdf_filename = f"Report_{session_id[:16]}.pdf"
     generate_pdf_artifact(pdf_filename, title, report_content, session_id)
@@ -1467,7 +1455,7 @@ def process_and_run(title: str, issue_text: str):
                     f"<a href='{media_source_url}' target='_blank'>📥 Download Full PDF Artifact</a>"
                 )
                 post_payload = {
-                    "title": f"Governance Report: {title[:160]}",
+                    "title": f"Governance Report: {title}",
                     "content": wp_body,
                     "status": "publish",
                     "featured_media": media_id
