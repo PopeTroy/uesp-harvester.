@@ -1,5 +1,6 @@
 import os
 import re
+import sys
 import html
 import math
 import requests
@@ -1353,12 +1354,23 @@ class UGPELDOWEngine:
         )
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return float(default)
+    try:
+        return float(raw)
+    except ValueError:
+        return float(default)
+
+
 def run_em_sand_benchmark_bridge(title: str, prompt_text: str) -> dict:
     """Runs em_sand_bench simulation and silent-passenger probe without altering existing flows."""
-    bench_mod = em_sand_bench if (HAS_EM_SAND_BENCH and em_sand_bench is not None) else globals()
+    self_mod = sys.modules[__name__]
+    bench_mod = em_sand_bench if (HAS_EM_SAND_BENCH and em_sand_bench is not None) else self_mod
 
     combined = f"{title} {prompt_text[:500]}".lower()
-    chosen_lattice = os.getenv("EM_LATTICE_TYPE")
+    chosen_lattice = (os.getenv("EM_LATTICE_TYPE") or "").strip()
     if not chosen_lattice:
         if "dark" in combined or "non-em" in combined or "neutrino" in combined:
             chosen_lattice = "dark_sector_non_em"
@@ -1374,8 +1386,8 @@ def run_em_sand_benchmark_bridge(title: str, prompt_text: str) -> dict:
         if chosen_lattice in ("dark_sector_non_em", "neutrino_weak_neutral", "neutron_nuclear_neutral", "em_neutral_dark_proxy")
         else 0.5
     )
-    chosen_em = float(os.getenv("EM_COUPLING", default_em))
-    chosen_weathering = float(os.getenv("EM_WEATHERING_INDEX", 0.15))
+    chosen_em = _env_float("EM_COUPLING", default_em)
+    chosen_weathering = _env_float("EM_WEATHERING_INDEX", 0.15)
 
     sim_out = bench_mod.run_simulation(
         steps=40,
