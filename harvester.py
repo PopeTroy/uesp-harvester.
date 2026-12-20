@@ -38,6 +38,14 @@ from reportlab.lib.units import inch
 # ==============================================================================
 NVIDIA_KEY = os.getenv("NVIDIA_API_KEY")
 NVIDIA_ENDPOINT = os.getenv("NVIDIA_ENDPOINT", "https://integrate.api.nvidia.com/v1/chat/completions")
+NVIDIA_FALLBACK_ENDPOINTS = [
+    ep.strip()
+    for ep in os.getenv(
+        "NVIDIA_FALLBACK_ENDPOINTS",
+        "https://integrate.api.nvidia.com/v1/chat/completions,https://api.nvcf.nvidia.com/v1/chat/completions",
+    ).split(",")
+    if ep.strip()
+]
 PRIMARY_NIM_MODEL = os.getenv("PRIMARY_NIM_MODEL", "nvidia/nemotron-3-ultra-550b-a55b")
 SECONDARY_NIM_MODEL = os.getenv("SECONDARY_NIM_MODEL", "nvidia/nemotron-3-super-120b-a12b")
 TERTIARY_COMPLETION_MODEL = os.getenv("TERTIARY_COMPLETION_MODEL", "openai/gpt-oss-20b")
@@ -779,28 +787,74 @@ def _finalize_report_closure(text: str, title: str, sim_data: dict) -> str:
     return cleaned
 
 
-def _fetch_available_nim_models(session: requests.Session, endpoint: str, headers: dict) -> set | None:
-    """Best-effort preflight against /v1/models to surface catalog churn early."""
+def _candidate_models_urls(endpoint: str) -> List[str]:
+    urls = []
+    override = os.getenv("NIM_MODELS_URL", "").strip()
+    if override:
+        urls.append(override)
+    for ep in [endpoint] + NVIDIA_FALLBACK_ENDPOINTS:
+        base_url = re.sub(r'/chat/completions/?$', '/models', ep)
+        if base_url not in urls:
+            urls.append(base_url)
+    return urls
+
+
+def _fetch_available_nim_models(session: requests.Session, endpoint: str, headers: dict) -> Tuple[set | None, str | None]:
+    """Best-effort preflight against /v1/models across candidate NIM endpoints."""
     if not NIM_PREFLIGHT_MODELS:
-        return None
-    models_url = re.sub(r'/chat/completions/?$', '/models', endpoint)
-    try:
-        resp = session.get(models_url, headers=headers, timeout=(NIM_CONNECT_TIMEOUT, 15))
-        if resp.status_code != 200:
-            print(f"[WARN] NIM /models preflight returned HTTP {resp.status_code}: {resp.text[:200]}")
-            return None
-        data = resp.json().get("data", [])
-        ids = {item.get("id") for item in data if isinstance(item, dict) and item.get("id")}
-        return ids or None
-    except Exception as e:
-        print(f"[WARN] NIM /models preflight skipped: {e}")
-        return None
+        return None, None
+    for models_url in _candidate_models_urls(endpoint):
+        try:
+            resp = session.get(models_url, headers=headers, timeout=(NIM_CONNECT_TIMEOUT, 15))
+            if resp.status_code != 200:
+                print(f"[WARN] NIM /models preflight ({models_url}) returned HTTP {resp.status_code}: {resp.text[:200]}")
+                continue
+            data = resp.json().get("data", [])
+            ids = {item.get("id") for item in data if isinstance(item, dict) and item.get("id")}
+            if ids:
+                print(f"ℹ️ NIM live catalog loaded from {models_url} ({len(ids)} models).")
+                return ids, models_url
+        except Exception as e:
+            print(f"[WARN] NIM /models preflight skipped for {models_url}: {e}")
+    return None, None
+
+
+def _resolve_cascade_models(catalog_ids: set | None) -> List[str]:
+    preferred_models = [
+        os.getenv("PRIMARY_NIM_MODEL", PRIMARY_NIM_MODEL),
+        os.getenv("SECONDARY_NIM_MODEL", SECONDARY_NIM_MODEL),
+        os.getenv("TERTIARY_COMPLETION_MODEL", TERTIARY_COMPLETION_MODEL),
+        os.getenv("QUATERNARY_SYNTHESIS_MODEL", QUATERNARY_SYNTHESIS_MODEL),
+    ]
+    if not catalog_ids:
+        return preferred_models
+
+    matched = [m for m in preferred_models if m in catalog_ids]
+    excluded_prefixes = (
+        "nvidia/parakeet", "nvidia/magpie", "nvidia/nemotron-parse", "nvidia/nemotron-ocr",
+        "nvidia/nemoretriever", "nvidia/llama-nemotron-embed", "nvidia/llama-nemotron-rerank",
+        "black-forest-labs/", "qwen/qwen-image", "microsoft/trellis", "stabilityai/",
+        "nvidia/cosmos", "nvidia/synthetic-video", "nvidia/active-speaker", "nvidia/lipsync",
+        "meta/llama-guard", "nvidia/llama-3.1-nemotron-safety-guard",
+    )
+    dynamic_chat = sorted(
+        m for m in catalog_ids
+        if not m.startswith(excluded_prefixes)
+        and "embed" not in m
+        and "rerank" not in m
+        and "transcribe" not in m
+        and "asr" not in m
+        and "tts" not in m
+    )
+    resolved = matched + [m for m in dynamic_chat[:4] if m not in matched]
+    return resolved or preferred_models
 
 
 def query_nvidia_nim_with_audit(title: str, prompt_text: str, sim_data: dict, prior_memories: list) -> Tuple[str, dict]:
     """
     Policy-aware NVIDIA NIM cascade with explicit HTTP diagnostics, rate-limit pacing,
-    catalog preflight, and honest fallback reporting.
+    live /v1/models catalog preflight, dynamic fallback selection, endpoint fallback,
+    and honest fallback reporting.
     """
     endpoint = os.getenv("NVIDIA_ENDPOINT", NVIDIA_ENDPOINT)
     api_key = os.getenv("NVIDIA_API_KEY", NVIDIA_KEY)
@@ -808,6 +862,8 @@ def query_nvidia_nim_with_audit(title: str, prompt_text: str, sim_data: dict, pr
     audit = {
         "nim_used": False,
         "source_mode": "local_fallback",
+        "catalog_source": None,
+        "endpoints_attempted": [],
         "models_attempted": [],
         "models_succeeded": [],
         "errors": [],
@@ -858,13 +914,6 @@ def query_nvidia_nim_with_audit(title: str, prompt_text: str, sim_data: dict, pr
         f"INSTRUCTION: Deliver a comprehensive corporate governance and feasibility audit report with all 5 sections and end with [AUDIT_REPORT_COMPLETE]."
     )
 
-    models_to_cascade = [
-        PRIMARY_NIM_MODEL,
-        SECONDARY_NIM_MODEL,
-        TERTIARY_COMPLETION_MODEL,
-        QUATERNARY_SYNTHESIS_MODEL,
-    ]
-
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -881,91 +930,102 @@ def query_nvidia_nim_with_audit(title: str, prompt_text: str, sim_data: dict, pr
     )
     session.mount("https://", HTTPAdapter(max_retries=retries))
 
-    catalog_ids = _fetch_available_nim_models(session, endpoint, headers)
+    catalog_ids, catalog_source = _fetch_available_nim_models(session, endpoint, headers)
+    audit["catalog_source"] = catalog_source
+    models_to_cascade = _resolve_cascade_models(catalog_ids)
+
+    endpoints_to_try = [endpoint] + [ep for ep in NVIDIA_FALLBACK_ENDPOINTS if ep != endpoint]
     accumulated_content = ""
+    auth_denied = False
 
-    for idx, model_name in enumerate(models_to_cascade):
-        if catalog_ids is not None and model_name not in catalog_ids:
-            msg = f"{model_name}: skipped (not present in /v1/models catalog)"
-            audit["errors"].append(msg)
-            print(f"[WARN] {msg}")
-            continue
+    for ep_idx, active_endpoint in enumerate(endpoints_to_try):
+        if auth_denied or (accumulated_content and _is_report_complete(accumulated_content)):
+            break
+        audit["endpoints_attempted"].append(active_endpoint)
 
-        if idx > 0 and NIM_PACING_SEC > 0:
-            time.sleep(NIM_PACING_SEC)
-
-        audit["models_attempted"].append(model_name)
-        print(f"🚀 Invoking NIM model [{model_name}]...")
-
-        if not accumulated_content:
-            user_msg = base_user_prompt
-        else:
-            trimmed_prefix = _trim_incomplete_tail(accumulated_content)
-            user_msg = (
-                f"{base_user_prompt}\n\n"
-                f"=== EXISTING PARTIAL REPORT (CONTINUE FROM END) ===\n{trimmed_prefix}\n\n"
-                f"INSTRUCTION: Complete remaining sections and end with [AUDIT_REPORT_COMPLETE]."
-            )
-
-        payload = {
-            "model": model_name,
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user_msg},
-            ],
-            "temperature": 0.25,
-            "max_tokens": 4096,
-        }
-
-        try:
-            response = session.post(
-                endpoint,
-                headers=headers,
-                json=payload,
-                timeout=(NIM_CONNECT_TIMEOUT, NIM_READ_TIMEOUT),
-            )
-            status = response.status_code
-            if status == 429:
-                retry_after = response.headers.get("Retry-After", "unknown")
-                err = f"{model_name}: HTTP 429 rate-limited (Retry-After={retry_after})"
-                audit["errors"].append(err)
-                print(f"[WARN] {err}")
-                continue
-            if status in (401, 403):
-                err = f"{model_name}: HTTP {status} auth/entitlement denied: {response.text[:200]}"
-                audit["errors"].append(err)
-                print(f"[ERROR] {err}")
-                break
-            if status != 200:
-                err = f"{model_name}: HTTP {status}: {response.text[:200]}"
-                audit["errors"].append(err)
-                print(f"[WARN] {err}")
+        for idx, model_name in enumerate(models_to_cascade):
+            if catalog_ids is not None and model_name not in catalog_ids:
+                msg = f"{model_name}@{active_endpoint}: skipped (not present in /v1/models catalog)"
+                audit["errors"].append(msg)
+                print(f"[WARN] {msg}")
                 continue
 
-            body = response.json()
-            choice = (body.get("choices") or [{}])[0]
-            content = (choice.get("message") or {}).get("content", "").strip()
-            finish_reason = choice.get("finish_reason", "")
-            if not content:
-                audit["errors"].append(f"{model_name}: empty content")
-                continue
+            if (ep_idx > 0 or idx > 0) and NIM_PACING_SEC > 0:
+                time.sleep(NIM_PACING_SEC)
 
-            audit["models_succeeded"].append(model_name)
-            audit["nim_used"] = True
+            audit["models_attempted"].append(f"{model_name}@{active_endpoint}")
+            print(f"🚀 Invoking NIM model [{model_name}] on [{active_endpoint}]...")
+
             if not accumulated_content:
-                accumulated_content = content
-                audit["source_mode"] = "nim_live"
+                user_msg = base_user_prompt
             else:
                 trimmed_prefix = _trim_incomplete_tail(accumulated_content)
-                accumulated_content = f"{trimmed_prefix}\n\n{content}".strip()
-                audit["source_mode"] = "nim_continued"
+                user_msg = (
+                    f"{base_user_prompt}\n\n"
+                    f"=== EXISTING PARTIAL REPORT (CONTINUE FROM END) ===\n{trimmed_prefix}\n\n"
+                    f"INSTRUCTION: Complete remaining sections and end with [AUDIT_REPORT_COMPLETE]."
+                )
 
-            if finish_reason != "length" and _is_report_complete(accumulated_content):
-                break
-        except Exception as e:
-            err = f"{model_name}: exception {type(e).__name__}: {e}"
-            audit["errors"].append(err)
-            print(f"[WARN] {err}")
+            payload = {
+                "model": model_name,
+                "messages": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": user_msg},
+                ],
+                "temperature": 0.25,
+                "max_tokens": 4096,
+            }
+
+            try:
+                response = session.post(
+                    active_endpoint,
+                    headers=headers,
+                    json=payload,
+                    timeout=(NIM_CONNECT_TIMEOUT, NIM_READ_TIMEOUT),
+                )
+                status = response.status_code
+                if status == 429:
+                    retry_after = response.headers.get("Retry-After", "unknown")
+                    err = f"{model_name}@{active_endpoint}: HTTP 429 rate-limited (Retry-After={retry_after})"
+                    audit["errors"].append(err)
+                    print(f"[WARN] {err}")
+                    continue
+                if status in (401, 403):
+                    err = f"{model_name}@{active_endpoint}: HTTP {status} auth/entitlement denied: {response.text[:200]}"
+                    audit["errors"].append(err)
+                    print(f"[ERROR] {err}")
+                    auth_denied = True
+                    break
+                if status != 200:
+                    err = f"{model_name}@{active_endpoint}: HTTP {status}: {response.text[:200]}"
+                    audit["errors"].append(err)
+                    print(f"[WARN] {err}")
+                    continue
+
+                body = response.json()
+                choice = (body.get("choices") or [{}])[0]
+                content = (choice.get("message") or {}).get("content", "").strip()
+                finish_reason = choice.get("finish_reason", "")
+                if not content:
+                    audit["errors"].append(f"{model_name}@{active_endpoint}: empty content")
+                    continue
+
+                audit["models_succeeded"].append(model_name)
+                audit["nim_used"] = True
+                if not accumulated_content:
+                    accumulated_content = content
+                    audit["source_mode"] = "nim_live"
+                else:
+                    trimmed_prefix = _trim_incomplete_tail(accumulated_content)
+                    accumulated_content = f"{trimmed_prefix}\n\n{content}".strip()
+                    audit["source_mode"] = "nim_continued"
+
+                if finish_reason != "length" and _is_report_complete(accumulated_content):
+                    break
+            except Exception as e:
+                err = f"{model_name}@{active_endpoint}: exception {type(e).__name__}: {e}"
+                audit["errors"].append(err)
+                print(f"[WARN] {err}")
 
     if not accumulated_content:
         return generate_local_corporate_fallback(title, prompt_text, sim_data), audit
@@ -1177,6 +1237,7 @@ def generate_pdf_artifact(filename: str, title: str, content: str, session_id: s
         f"ECTA & ENTERPRISE GOVERNANCE MANIFEST:\n"
         f"• SHA256 ECTA Timestamped Session: {session_id}\n"
         f"• Synthesis Mode: {audit.get('source_mode', 'unknown')} (NIM Live={audit.get('nim_used', False)})\n"
+        f"• Catalog Source: {audit.get('catalog_source') or 'none'}\n"
         f"• Models Succeeded: {', '.join(audit.get('models_succeeded', [])) or 'none'}\n"
         f"• Knowledge Catalog: Registered ({len(NVIDIA_NIM_CATALOG)} Active Models) | Probes: {EPHEMERAL_SWARM_COUNT}"
     )
@@ -1223,6 +1284,8 @@ def process_and_run(title: str, issue_text: str):
     _write_github_summary([
         "### NIM Governance Audit",
         f"- **Mode:** `{nim_audit.get('source_mode')}` (`nim_used={nim_audit.get('nim_used')}`)",
+        f"- **Catalog Source:** `{nim_audit.get('catalog_source') or 'none'}`",
+        f"- **Endpoints Attempted:** `{', '.join(nim_audit.get('endpoints_attempted', [])) or 'none'}`",
         f"- **Succeeded:** `{', '.join(nim_audit.get('models_succeeded', [])) or 'none'}`",
         f"- **Errors:** `{'; '.join(nim_audit.get('errors', [])) or 'none'}`",
     ])
