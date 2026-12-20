@@ -36,10 +36,23 @@ from reportlab.lib.units import inch
 # ==============================================================================
 NVIDIA_KEY = os.getenv("NVIDIA_API_KEY")
 NVIDIA_ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions"
-PRIMARY_NIM_MODEL = os.getenv("PRIMARY_NIM_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b")
-SECONDARY_NIM_MODEL = os.getenv("SECONDARY_NIM_MODEL", "qwen/qwen4-35b-a3b")
+PRIMARY_NIM_MODEL = os.getenv("PRIMARY_NIM_MODEL", "qwen/qwen4-35b-a3b")
+SECONDARY_NIM_MODEL = os.getenv("SECONDARY_NIM_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b")
 TERTIARY_COMPLETION_MODEL = os.getenv("TERTIARY_COMPLETION_MODEL", "minimaxai/minimax-m3.1-flash")
 QUATERNARY_SYNTHESIS_MODEL = os.getenv("QUATERNARY_SYNTHESIS_MODEL", "moonshotai/kimi-k3.1-pro")
+REASONING_FALLBACK_MODEL = os.getenv("REASONING_FALLBACK_MODEL", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning")
+
+VIABLE_NIM_CHAT_MODELS = [
+    PRIMARY_NIM_MODEL,
+    SECONDARY_NIM_MODEL,
+    TERTIARY_COMPLETION_MODEL,
+    QUATERNARY_SYNTHESIS_MODEL,
+    REASONING_FALLBACK_MODEL,
+    "stepfun-ai/step-5-preview",
+    "z-ai/glm-5-3-flash",
+    "thinkingmachines/inkling-2-mini",
+    "thinkingmachines/inkling-2-small",
+]
 
 # Ephemeral Swarm Scale for Enterprise Audit
 EPHEMERAL_SWARM_COUNT = 200
@@ -747,14 +760,14 @@ class UnifiedHeuristicEngine:
     def __init__(self, goal_vector, covariance_matrix, target_distribution, k_constant=0.666, max_threshold=12.0):
         self.goal = np.array(goal_vector, dtype=float)
         self.sigma = np.array(covariance_matrix, dtype=float)
-        
+
         # Precompute inverse covariance matrix with small diagonal regularization for numerical stability
         self.sigma_inv = np.linalg.inv(self.sigma + np.eye(self.sigma.shape[0]) * 1e-5)
-        
+
         # Normalize target probability distribution (Q)
         self.q_dist = np.array(target_distribution, dtype=float)
         self.q_dist /= np.sum(self.q_dist)
-        
+
         self.k = float(k_constant)
         self.max_threshold = float(max_threshold)
         # Critical collapse boundary scaled by K = 0.666
@@ -773,30 +786,30 @@ class UnifiedHeuristicEngine:
     def compute_kl_divergence(self, p_distribution: list) -> float:
         """Tier 3: Information divergence between current belief state P and goal Q."""
         p = np.array(p_distribution, dtype=float)
-        p /= np.sum(p) # Normalize P
-        
+        p /= np.sum(p)  # Normalize P
+
         # Clip values with epsilon to avoid division by zero or log(0)
         eps = 1e-10
         p = np.clip(p, eps, 1.0)
         q = np.clip(self.q_dist, eps, 1.0)
-        
+
         return float(np.sum(p * np.log(p / q)))
 
     def evaluate_shadow_clone(self, clone_id: int, state_vector: list, p_distribution: list) -> dict:
         state = np.array(state_vector, dtype=float)
-        
+
         # 1. Calculate individual heuristic components
         h_euc = self.compute_euclidean(state)
         h_mah = self.compute_mahalanobis(state)
         h_kl = self.compute_kl_divergence(p_distribution)
-        
-        # 2. Combine into a unified composite heuristic score 
+
+        # 2. Combine into a unified composite heuristic score
         # (Balancing geometric distance, feature covariance, and information entropy)
         raw_heuristic = (0.35 * h_euc) + (0.45 * h_mah) + (0.20 * h_kl)
-        
+
         # 3. Apply the K = 0.666 universal scaling constant for strict admissibility
         h_scaled = self.k * raw_heuristic
-        
+
         # 4. Poof Diagnostic Trigger
         if h_scaled > self.d_crit or np.isinf(h_kl) or np.isnan(h_scaled):
             return {
@@ -852,7 +865,7 @@ def execute_sentinel_clone_loop(
         [0.0, 0.1, 0.2, 1.9]
     ]
     target_prob_dist = [0.4, 0.3, 0.2, 0.1]
-    
+
     engine = UnifiedHeuristicEngine(
         goal_vector=goal_vec,
         covariance_matrix=cov_matrix,
@@ -875,13 +888,13 @@ def execute_sentinel_clone_loop(
     for i in range(1, total_ephemeral_clones + 1):
         simulated_state = goal_vec + np.random.normal(0, 3.5, size=4)
         simulated_prob_dist = np.random.dirichlet(np.ones(4))
-        
+
         result = engine.evaluate_shadow_clone(
             clone_id=i,
             state_vector=simulated_state,
             p_distribution=simulated_prob_dist
         )
-        
+
         if result["status"] == "POOF":
             poofed_clones += 1
             if sample_poof_log is None:
@@ -1041,12 +1054,7 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
         f"INSTRUCTION: Deliver a comprehensive, rigorous corporate governance and feasibility audit report for '{title}' and '{prompt_text}'. Ensure exhaustive completeness so that all sections (Executive Findings, First-Principles Mechanics/Cosmogenesis, Execution Protocol, Risk Matrix, and Final Verdict) are fully fleshed out with professional corporate language and NIST sensor annotations in brackets. End the completed report with [AUDIT_REPORT_COMPLETE]."
     )
 
-    models_to_cascade = [
-        PRIMARY_NIM_MODEL,
-        SECONDARY_NIM_MODEL,
-        TERTIARY_COMPLETION_MODEL,
-        QUATERNARY_SYNTHESIS_MODEL
-    ]
+    models_to_cascade = list(dict.fromkeys(VIABLE_NIM_CHAT_MODELS))
 
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -1126,8 +1134,8 @@ def generate_local_corporate_fallback(title: str, prompt_text: str, sim_data: di
     if sim_data["requires_physics"]:
         physics_section = (
             "\n## 2.1 Unified Grand Prophetic Equation & Dimensional Overwrite Breakdown ([Sentinel_Analyst])\n"
-            f"- Universal Scaling Constant ($k$): 0.666\n"
-            f"- Earth Gravity Constant ($g$): 9.80665 m/s^2\n"
+            f"- Universal Scaling Constant (k): 0.666\n"
+            f"- Earth Gravity Constant (g): 9.80665 m/s^2\n"
             f"- UGPE Evaluated Flux: {sim_data['ugpe_metric']}\n"
             f"- LDOW Overwrite Index: {sim_data['ldow_metric']}\n"
             "The physical system parameters are governed strictly by known fundamental constants without arbitrary inflation.\n"
@@ -1347,7 +1355,7 @@ def generate_pdf_artifact(filename: str, title: str, content: str, session_id: s
     manifest_text = (
         f"ECTA & ENTERPRISE GOVERNANCE MANIFEST:\n"
         f"• SHA256 ECTA Timestamped Session: {session_id}\n"
-        f"• Multi-Model Iterative Completion Protocol: Active (Cascaded Models)\n"
+        f"• Multi-Model Iterative Completion Protocol: Active ({len(dict.fromkeys(VIABLE_NIM_CHAT_MODELS))} Cascaded Models)\n"
         f"• Knowledge Catalog: Registered ({len(NVIDIA_NIM_CATALOG)} Active Models)\n"
         f"• Governance Audit Scale: {EPHEMERAL_SWARM_COUNT} Probes | NIST Sensor Annotations"
     )
