@@ -103,6 +103,8 @@ NVIDIA_NIM_CATALOG = {
     "mistral_large_4_1t": "mistralai/mistral-large-4-1t-a52b",
     "mistral_large_3_675b": "mistralai/mistral-large-3-675b",
     "glm_5_2": "z-ai/glm-5.2",
+    "glm_5_3_flash": "z-ai/glm-5.3-flash",
+    "step_5_preview": "stepfun-ai/step-5-preview",
     "riva_translate_1.6b": "nvidia/riva-translate-1.6b",
     "riva_translate_4b": "nvidia/riva-translate-4b-instruct-v1_1",
 
@@ -132,6 +134,7 @@ NVIDIA_NIM_CATALOG = {
     "nemotron_3_5_embed_1b": "nvidia/nemotron-3.5-embed-1b",
     "nemotron_3_5_embed_8b": "nvidia/nemotron-3.5-embed-8b",
     "nemotron_3_5_rerank_8b": "nvidia/nemotron-3.5-rerank-8b",
+    "nemotron_3_5_rerank_1b": "nvidia/nemotron-3.5-rerank-1b",
     "llama_nemotron_embed_vl": "nvidia/llama-nemotron-embed-vl-1b-v2",
     "llama_nemotron_rerank_vl": "nvidia/llama-nemotron-rerank-vl-1b-v2",
 
@@ -140,6 +143,7 @@ NVIDIA_NIM_CATALOG = {
     "flux_1_dev": "black-forest-labs/flux.1-dev",
     "flux_1_kontext_dev": "black-forest-labs/flux.1-kontext-dev",
     "flux_2_klein_4b": "black-forest-labs/flux.2-klein-4b",
+    "flux_3_image_klein": "black-forest-labs/flux-3-image-klein",
     "qwen_image": "qwen/qwen-image",
     "qwen_image_edit": "qwen/qwen-image-edit",
     "trellis_3d": "microsoft/trellis",
@@ -162,8 +166,31 @@ NVIDIA_NIM_CATALOG = {
     "kumo_relational": "nvidia/kumo-relational",
     "kumo_tabular": "nvidia/kumo-tabular",
     "ising_calibration": "nvidia/ising-calibration-1-35b-a3b",
+    "nemotron_3_5_decision_8b": "nvidia/nemotron-3.5-decision-8b",
+    "pplx_decider_v1_3": "perplexity-ai/pplx-decider-v1.3",
     "llama_guard_4_12b": "meta/llama-guard-4-12b",
     "llama_3.1_nemotron_safety_guard": "nvidia/llama-3.1-nemotron-safety-guard-8b-v3"
+}
+
+NVIDIA_MODEL_ENDPOINTS = {
+    "nvidia/nemotron-3-ultra-550b-a55b": "https://integrate.api.nvidia.com/v1/chat/completions",
+    "qwen/qwen4-35b-a3b": "https://integrate.api.nvidia.com/v1/chat/completions",
+    "z-ai/glm-5.3-flash": "https://integrate.api.nvidia.com/v1/chat/completions",
+    "stepfun-ai/step-5-preview": "https://integrate.api.nvidia.com/v1/chat/completions",
+    "ipd/rfd4-proteina": "https://health.api.nvidia.com/v1/biology/ipd/rfd4-proteina/generative",
+    "black-forest-labs/flux-3-image-klein": "https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux-3-image-klein",
+    "kumo-tabular": "https://ai.api.nvidia.com/v1/structured-data/nvidia/kumo-tabular/predictions",
+    "nvidia/kumo-tabular": "https://ai.api.nvidia.com/v1/structured-data/nvidia/kumo-tabular/predictions",
+    "kumo-relational": "https://ai.api.nvidia.com/v1/structured-data/nvidia/kumo-relational/predictions",
+    "nvidia/kumo-relational": "https://ai.api.nvidia.com/v1/structured-data/nvidia/kumo-relational/predictions",
+    "nvidia/nemotron-3.5-rerank-1b": "https://ai.api.nvidia.com/v1/retrieval/nvidia/nemotron-3.5-rerank-1b/reranking",
+    "nvidia/nemotron-3.5-decision-8b": "https://integrate.api.nvidia.com/v1/systemone",
+    "perplexity-ai/pplx-decider-v1.3": "https://integrate.api.nvidia.com/v1/decisions",
+}
+
+THINKING_CHAT_MODELS = {
+    "nvidia/nemotron-3-ultra-550b-a55b",
+    "qwen/qwen4-35b-a3b",
 }
 
 ONNX_MODEL_PATH = "ddpg_sentinel_policy.onnx"
@@ -851,6 +878,7 @@ def _resolve_cascade_models(catalog_ids: set | None) -> List[str]:
         "transcribe", "asr", "tts", "flux", "image", "trellis", "stable-diffusion",
         "cosmos", "synthetic-video", "active-speaker", "lipsync", "guard",
         "starcoder", "gliner", "pii", "ner", "mellum", "evo2", "openfold", "boltz",
+        "ising", "calibration", "kumo", "rfd4", "proteina", "decider", "decision",
     )
     dynamic_chat = sorted(
         m for m in catalog_ids
@@ -937,7 +965,7 @@ def query_nvidia_nim_with_audit(title: str, prompt_text: str, sim_data: dict, pr
         total=NIM_MAX_RETRIES,
         backoff_factor=1.0,
         status_forcelist=[500, 502, 503, 504],
-        allowed_methods=["POST", "GET"],
+        allowed_methods=["GET"],
         raise_on_status=False,
     )
     session.mount("https://", HTTPAdapter(max_retries=retries))
@@ -953,7 +981,7 @@ def query_nvidia_nim_with_audit(title: str, prompt_text: str, sim_data: dict, pr
     ]
     accumulated_content = ""
     auth_denied = False
-    # 3. Session-level skip list for DEGRADED (400) and account-404 models.
+    # 3. Session-level skip list for DEGRADED (400), account-404, and timed-out models.
     failed_models = set()
 
     for ep_idx, active_endpoint in enumerate(endpoints_to_try):
@@ -963,15 +991,21 @@ def query_nvidia_nim_with_audit(title: str, prompt_text: str, sim_data: dict, pr
 
         for idx, model_name in enumerate(models_to_cascade):
             if model_name in failed_models:
-                msg = f"{model_name}@{active_endpoint}: skipped (session-cached DEGRADED/account-404)"
+                msg = f"{model_name}@{active_endpoint}: skipped (session-cached DEGRADED/account-404/timeout)"
                 audit["errors"].append(msg)
                 if model_name not in audit["models_skipped_session"]:
                     audit["models_skipped_session"].append(model_name)
                 print(f"[WARN] {msg}")
                 continue
 
-            if catalog_ids is not None and model_name not in catalog_ids:
-                msg = f"{model_name}@{active_endpoint}: skipped (not present in /v1/models catalog)"
+            routed_endpoint = NVIDIA_MODEL_ENDPOINTS.get(model_name, active_endpoint)
+            if routed_endpoint != active_endpoint and routed_endpoint in audit["endpoints_attempted"]:
+                continue
+            if routed_endpoint not in audit["endpoints_attempted"]:
+                audit["endpoints_attempted"].append(routed_endpoint)
+
+            if catalog_ids is not None and model_name not in catalog_ids and model_name not in NVIDIA_MODEL_ENDPOINTS:
+                msg = f"{model_name}@{routed_endpoint}: skipped (not present in /v1/models catalog)"
                 audit["errors"].append(msg)
                 print(f"[WARN] {msg}")
                 continue
@@ -979,8 +1013,8 @@ def query_nvidia_nim_with_audit(title: str, prompt_text: str, sim_data: dict, pr
             if (ep_idx > 0 or idx > 0) and NIM_PACING_SEC > 0:
                 time.sleep(NIM_PACING_SEC)
 
-            audit["models_attempted"].append(f"{model_name}@{active_endpoint}")
-            print(f"🚀 Invoking NIM model [{model_name}] on [{active_endpoint}]...")
+            audit["models_attempted"].append(f"{model_name}@{routed_endpoint}")
+            print(f"🚀 Invoking NIM model [{model_name}] on [{routed_endpoint}]...")
 
             if not accumulated_content:
                 user_msg = base_user_prompt
@@ -1001,10 +1035,14 @@ def query_nvidia_nim_with_audit(title: str, prompt_text: str, sim_data: dict, pr
                 "temperature": 0.25,
                 "max_tokens": 4096,
             }
+            if model_name in THINKING_CHAT_MODELS:
+                payload["chat_template_kwargs"] = {"enable_thinking": True}
+            if model_name == "z-ai/glm-5.3-flash":
+                payload["seed"] = 0
 
             try:
                 response = session.post(
-                    active_endpoint,
+                    routed_endpoint,
                     headers=headers,
                     json=payload,
                     timeout=(NIM_CONNECT_TIMEOUT, NIM_READ_TIMEOUT),
@@ -1013,18 +1051,18 @@ def query_nvidia_nim_with_audit(title: str, prompt_text: str, sim_data: dict, pr
                 body_snippet = response.text[:200]
                 if status == 429:
                     retry_after = response.headers.get("Retry-After", "unknown")
-                    err = f"{model_name}@{active_endpoint}: HTTP 429 rate-limited (Retry-After={retry_after})"
+                    err = f"{model_name}@{routed_endpoint}: HTTP 429 rate-limited (Retry-After={retry_after})"
                     audit["errors"].append(err)
                     print(f"[WARN] {err}")
                     continue
                 if status in (401, 403):
-                    err = f"{model_name}@{active_endpoint}: HTTP {status} auth/entitlement denied: {body_snippet}"
+                    err = f"{model_name}@{routed_endpoint}: HTTP {status} auth/entitlement denied: {body_snippet}"
                     audit["errors"].append(err)
                     print(f"[ERROR] {err}")
                     auth_denied = True
                     break
                 if status != 200:
-                    err = f"{model_name}@{active_endpoint}: HTTP {status}: {body_snippet}"
+                    err = f"{model_name}@{routed_endpoint}: HTTP {status}: {body_snippet}"
                     audit["errors"].append(err)
                     print(f"[WARN] {err}")
                     if (
@@ -1036,10 +1074,14 @@ def query_nvidia_nim_with_audit(title: str, prompt_text: str, sim_data: dict, pr
 
                 body = response.json()
                 choice = (body.get("choices") or [{}])[0]
-                content = (choice.get("message") or {}).get("content", "").strip()
+                msg = choice.get("message") or {}
+                raw_content = msg.get("content")
+                if raw_content is None:
+                    raw_content = msg.get("reasoning_content") or ""
+                content = str(raw_content).strip()
                 finish_reason = choice.get("finish_reason", "")
                 if not content:
-                    audit["errors"].append(f"{model_name}@{active_endpoint}: empty content")
+                    audit["errors"].append(f"{model_name}@{routed_endpoint}: empty content")
                     continue
 
                 audit["models_succeeded"].append(model_name)
@@ -1055,9 +1097,11 @@ def query_nvidia_nim_with_audit(title: str, prompt_text: str, sim_data: dict, pr
                 if finish_reason != "length" and _is_report_complete(accumulated_content):
                     break
             except Exception as e:
-                err = f"{model_name}@{active_endpoint}: exception {type(e).__name__}: {e}"
+                err = f"{model_name}@{routed_endpoint}: exception {type(e).__name__}: {e}"
                 audit["errors"].append(err)
                 print(f"[WARN] {err}")
+                if "timed out" in str(e).lower() or isinstance(e, (requests.Timeout, TimeoutError)):
+                    failed_models.add(model_name)
 
     if not accumulated_content:
         return generate_local_corporate_fallback(title, prompt_text, sim_data), audit
