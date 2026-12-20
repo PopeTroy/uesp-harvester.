@@ -38,13 +38,14 @@ from reportlab.lib.units import inch
 # ==============================================================================
 NVIDIA_KEY = os.getenv("NVIDIA_API_KEY")
 NVIDIA_ENDPOINT = os.getenv("NVIDIA_ENDPOINT", "https://integrate.api.nvidia.com/v1/chat/completions")
+# 1. Exclude NVCF (non-OpenAI-compatible /v1/chat/completions host) from chat fallbacks.
 NVIDIA_FALLBACK_ENDPOINTS = [
     ep.strip()
     for ep in os.getenv(
         "NVIDIA_FALLBACK_ENDPOINTS",
-        "https://integrate.api.nvidia.com/v1/chat/completions,https://api.nvcf.nvidia.com/v1/chat/completions",
+        "https://integrate.api.nvidia.com/v1/chat/completions",
     ).split(",")
-    if ep.strip()
+    if ep.strip() and "api.nvcf.nvidia.com" not in ep
 ]
 PRIMARY_NIM_MODEL = os.getenv("PRIMARY_NIM_MODEL", "nvidia/nemotron-3-ultra-550b-a55b")
 SECONDARY_NIM_MODEL = os.getenv("SECONDARY_NIM_MODEL", "nvidia/nemotron-3-super-120b-a12b")
@@ -793,6 +794,8 @@ def _candidate_models_urls(endpoint: str) -> List[str]:
     if override:
         urls.append(override)
     for ep in [endpoint] + NVIDIA_FALLBACK_ENDPOINTS:
+        if "api.nvcf.nvidia.com" in ep:
+            continue
         base_url = re.sub(r'/chat/completions/?$', '/models', ep)
         if base_url not in urls:
             urls.append(base_url)
@@ -820,6 +823,12 @@ def _fetch_available_nim_models(session: requests.Session, endpoint: str, header
 
 
 def _resolve_cascade_models(catalog_ids: set | None) -> List[str]:
+    # 2. Support NIM_CHAT_MODELS override and tighten chat-model allowlist/denylist.
+    pinned = [
+        m.strip()
+        for m in os.getenv("NIM_CHAT_MODELS", "").split(",")
+        if m.strip()
+    ]
     preferred_models = [
         os.getenv("PRIMARY_NIM_MODEL", PRIMARY_NIM_MODEL),
         os.getenv("SECONDARY_NIM_MODEL", SECONDARY_NIM_MODEL),
@@ -827,9 +836,9 @@ def _resolve_cascade_models(catalog_ids: set | None) -> List[str]:
         os.getenv("QUATERNARY_SYNTHESIS_MODEL", QUATERNARY_SYNTHESIS_MODEL),
     ]
     if not catalog_ids:
-        return preferred_models
+        return list(dict.fromkeys(pinned + preferred_models))
 
-    matched = [m for m in preferred_models if m in catalog_ids]
+    matched = [m for m in (pinned + preferred_models) if m in catalog_ids]
     excluded_prefixes = (
         "nvidia/parakeet", "nvidia/magpie", "nvidia/nemotron-parse", "nvidia/nemotron-ocr",
         "nvidia/nemoretriever", "nvidia/llama-nemotron-embed", "nvidia/llama-nemotron-rerank",
@@ -837,24 +846,26 @@ def _resolve_cascade_models(catalog_ids: set | None) -> List[str]:
         "nvidia/cosmos", "nvidia/synthetic-video", "nvidia/active-speaker", "nvidia/lipsync",
         "meta/llama-guard", "nvidia/llama-3.1-nemotron-safety-guard",
     )
+    excluded_tokens = (
+        "parakeet", "magpie", "parse", "ocr", "retriever", "embed", "rerank",
+        "transcribe", "asr", "tts", "flux", "image", "trellis", "stable-diffusion",
+        "cosmos", "synthetic-video", "active-speaker", "lipsync", "guard",
+        "starcoder", "gliner", "pii", "ner", "mellum", "evo2", "openfold", "boltz",
+    )
     dynamic_chat = sorted(
         m for m in catalog_ids
         if not m.startswith(excluded_prefixes)
-        and "embed" not in m
-        and "rerank" not in m
-        and "transcribe" not in m
-        and "asr" not in m
-        and "tts" not in m
+        and not any(tok in m.lower() for tok in excluded_tokens)
     )
-    resolved = matched + [m for m in dynamic_chat[:4] if m not in matched]
-    return resolved or preferred_models
+    resolved = list(dict.fromkeys(matched + dynamic_chat[:6]))
+    return resolved or list(dict.fromkeys(pinned + preferred_models))
 
 
 def query_nvidia_nim_with_audit(title: str, prompt_text: str, sim_data: dict, prior_memories: list) -> Tuple[str, dict]:
     """
     Policy-aware NVIDIA NIM cascade with explicit HTTP diagnostics, rate-limit pacing,
     live /v1/models catalog preflight, dynamic fallback selection, endpoint fallback,
-    and honest fallback reporting.
+    session-level DEGRADED/account-404 skip list, and honest fallback reporting.
     """
     endpoint = os.getenv("NVIDIA_ENDPOINT", NVIDIA_ENDPOINT)
     api_key = os.getenv("NVIDIA_API_KEY", NVIDIA_KEY)
@@ -866,6 +877,7 @@ def query_nvidia_nim_with_audit(title: str, prompt_text: str, sim_data: dict, pr
         "endpoints_attempted": [],
         "models_attempted": [],
         "models_succeeded": [],
+        "models_skipped_session": [],
         "errors": [],
     }
 
@@ -934,9 +946,15 @@ def query_nvidia_nim_with_audit(title: str, prompt_text: str, sim_data: dict, pr
     audit["catalog_source"] = catalog_source
     models_to_cascade = _resolve_cascade_models(catalog_ids)
 
-    endpoints_to_try = [endpoint] + [ep for ep in NVIDIA_FALLBACK_ENDPOINTS if ep != endpoint]
+    # 1. Keep chat fallback endpoints strictly OpenAI-compatible (no NVCF).
+    endpoints_to_try = [endpoint] + [
+        ep for ep in NVIDIA_FALLBACK_ENDPOINTS
+        if ep != endpoint and "api.nvcf.nvidia.com" not in ep
+    ]
     accumulated_content = ""
     auth_denied = False
+    # 3. Session-level skip list for DEGRADED (400) and account-404 models.
+    failed_models = set()
 
     for ep_idx, active_endpoint in enumerate(endpoints_to_try):
         if auth_denied or (accumulated_content and _is_report_complete(accumulated_content)):
@@ -944,6 +962,14 @@ def query_nvidia_nim_with_audit(title: str, prompt_text: str, sim_data: dict, pr
         audit["endpoints_attempted"].append(active_endpoint)
 
         for idx, model_name in enumerate(models_to_cascade):
+            if model_name in failed_models:
+                msg = f"{model_name}@{active_endpoint}: skipped (session-cached DEGRADED/account-404)"
+                audit["errors"].append(msg)
+                if model_name not in audit["models_skipped_session"]:
+                    audit["models_skipped_session"].append(model_name)
+                print(f"[WARN] {msg}")
+                continue
+
             if catalog_ids is not None and model_name not in catalog_ids:
                 msg = f"{model_name}@{active_endpoint}: skipped (not present in /v1/models catalog)"
                 audit["errors"].append(msg)
@@ -984,6 +1010,7 @@ def query_nvidia_nim_with_audit(title: str, prompt_text: str, sim_data: dict, pr
                     timeout=(NIM_CONNECT_TIMEOUT, NIM_READ_TIMEOUT),
                 )
                 status = response.status_code
+                body_snippet = response.text[:200]
                 if status == 429:
                     retry_after = response.headers.get("Retry-After", "unknown")
                     err = f"{model_name}@{active_endpoint}: HTTP 429 rate-limited (Retry-After={retry_after})"
@@ -991,15 +1018,20 @@ def query_nvidia_nim_with_audit(title: str, prompt_text: str, sim_data: dict, pr
                     print(f"[WARN] {err}")
                     continue
                 if status in (401, 403):
-                    err = f"{model_name}@{active_endpoint}: HTTP {status} auth/entitlement denied: {response.text[:200]}"
+                    err = f"{model_name}@{active_endpoint}: HTTP {status} auth/entitlement denied: {body_snippet}"
                     audit["errors"].append(err)
                     print(f"[ERROR] {err}")
                     auth_denied = True
                     break
                 if status != 200:
-                    err = f"{model_name}@{active_endpoint}: HTTP {status}: {response.text[:200]}"
+                    err = f"{model_name}@{active_endpoint}: HTTP {status}: {body_snippet}"
                     audit["errors"].append(err)
                     print(f"[WARN] {err}")
+                    if (
+                        (status == 400 and "DEGRADED" in body_snippet)
+                        or (status == 404 and "Not found for account" in body_snippet)
+                    ):
+                        failed_models.add(model_name)
                     continue
 
                 body = response.json()
@@ -1287,6 +1319,7 @@ def process_and_run(title: str, issue_text: str):
         f"- **Catalog Source:** `{nim_audit.get('catalog_source') or 'none'}`",
         f"- **Endpoints Attempted:** `{', '.join(nim_audit.get('endpoints_attempted', [])) or 'none'}`",
         f"- **Succeeded:** `{', '.join(nim_audit.get('models_succeeded', [])) or 'none'}`",
+        f"- **Session Skipped:** `{', '.join(nim_audit.get('models_skipped_session', [])) or 'none'}`",
         f"- **Errors:** `{'; '.join(nim_audit.get('errors', [])) or 'none'}`",
     ])
 
