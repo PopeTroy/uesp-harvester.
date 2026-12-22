@@ -2,6 +2,8 @@ import os
 import re
 import html
 import math
+import json
+import hashlib
 import requests
 import numpy as np
 import chromadb
@@ -36,6 +38,17 @@ from reportlab.lib.units import inch
 # ==============================================================================
 NVIDIA_KEY = os.getenv("NVIDIA_API_KEY")
 NVIDIA_ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions"
+NIM_EMBEDDINGS_ENDPOINT = os.getenv(
+    "NIM_EMBEDDINGS_ENDPOINT",
+    "https://integrate.api.nvidia.com/v1/embeddings"
+)
+NIM_RERANK_ENDPOINT = os.getenv(
+    "NIM_RERANK_ENDPOINT",
+    "https://ai.api.nvidia.com/v1/retrieval/nvidia/nemotron-3-5-rerank-1b/reranking"
+)
+NIM_EMBED_MODEL = os.getenv("NIM_EMBED_MODEL", "nvidia/nemotron-3.5-embed-1b")
+NIM_RERANK_MODEL = os.getenv("NIM_RERANK_MODEL", "nvidia/nemotron-3.5-rerank-1b")
+
 PRIMARY_NIM_MODEL = os.getenv("PRIMARY_NIM_MODEL", "moonshotai/kimi-k3.1-pro")
 SECONDARY_NIM_MODEL = os.getenv("SECONDARY_NIM_MODEL", "thinkingmachines/inkling-2-small")
 TERTIARY_COMPLETION_MODEL = os.getenv("TERTIARY_COMPLETION_MODEL", "qwen/qwen4-35b-a3b")
@@ -137,6 +150,7 @@ ONNX_MODEL_PATH = "ddpg_sentinel_policy.onnx"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "arm_memory_db")
 DISTILL_MEM_PATH = os.path.join(BASE_DIR, "distillation_memory.json")
+RAG_CACHE_DIR = os.path.join(BASE_DIR, "rag_cache")
 
 COMPANY_DETAILS = (
     "Celsius Tech Media Group\n"
@@ -726,6 +740,191 @@ def evaluate_ugpe_ldow_from_sim(title: str, prompt_text: str, sim_data: dict, po
     }
 
 # ==============================================================================
+# NIM Retrieval & Dual-RAG Helpers (Kimi K3.1 Pro + Inkling 2 Small)
+# ==============================================================================
+def _deterministic_fallback_embedding(text: str, dim: int = 384) -> List[float]:
+    digest = hashlib.sha256(text.encode("utf-8")).digest()
+    rng = np.random.default_rng(int.from_bytes(digest[:8], "little"))
+    vec = rng.standard_normal(dim).astype(np.float32)
+    norm = float(np.linalg.norm(vec))
+    return (vec / max(norm, 1e-8)).tolist()
+
+
+def nim_embed_texts(texts: List[str], api_key: str | None = None) -> List[List[float]]:
+    key = api_key or os.getenv("NVIDIA_API_KEY", NVIDIA_KEY)
+    if not texts:
+        return []
+    if not key:
+        return [_deterministic_fallback_embedding(t) for t in texts]
+    try:
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        resp = requests.post(
+            NIM_EMBEDDINGS_ENDPOINT,
+            headers=headers,
+            json={"model": NIM_EMBED_MODEL, "input": texts, "input_type": "passage"},
+            timeout=(10, 60),
+        )
+        if resp.status_code == 200:
+            rows = resp.json().get("data", [])
+            if len(rows) == len(texts):
+                return [r["embedding"] for r in rows]
+    except Exception as e:
+        print(f"[WARN] NIM embedding fallback to deterministic hash vector: {e}")
+    return [_deterministic_fallback_embedding(t) for t in texts]
+
+
+def nim_rerank_passages(query: str, passages: List[str], api_key: str | None = None, top_n: int = 4) -> List[str]:
+    key = api_key or os.getenv("NVIDIA_API_KEY", NVIDIA_KEY)
+    deduped = list(dict.fromkeys(p.strip() for p in passages if p and p.strip()))
+    if len(deduped) <= top_n:
+        return deduped[:top_n]
+    if not key:
+        return deduped[:top_n]
+    try:
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        resp = requests.post(
+            NIM_RERANK_ENDPOINT,
+            headers=headers,
+            json={
+                "model": NIM_RERANK_MODEL,
+                "query": {"text": query},
+                "passages": [{"text": p} for p in deduped],
+                "top_n": top_n,
+            },
+            timeout=(10, 60),
+        )
+        if resp.status_code == 200:
+            rankings = resp.json().get("rankings", [])
+            ranked = [deduped[r["index"]] for r in rankings if 0 <= r.get("index", -1) < len(deduped)]
+            if ranked:
+                return ranked[:top_n]
+    except Exception as e:
+        print(f"[WARN] NIM rerank fallback to order-preserved top_n: {e}")
+    return deduped[:top_n]
+
+
+def _load_rag_cache(cache_key: str) -> dict | None:
+    os.makedirs(RAG_CACHE_DIR, exist_ok=True)
+    path = os.path.join(RAG_CACHE_DIR, f"{cache_key}.json")
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _save_rag_cache(cache_key: str, payload: dict) -> None:
+    os.makedirs(RAG_CACHE_DIR, exist_ok=True)
+    path = os.path.join(RAG_CACHE_DIR, f"{cache_key}.json")
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=True, indent=2)
+    except Exception:
+        pass
+
+
+def build_dual_rag_packets(
+    vector_store: "LocalARMVectorStore",
+    title: str,
+    prompt_text: str,
+    sim_data: dict,
+    api_key: str | None = None,
+) -> dict:
+    """
+    Builds cached, reranked RAG evidence packets for:
+      - kimi_rag: deep semantic & precedent synthesis (moonshotai/kimi-k3.1-pro)
+      - inkling_rag: invariant, boundary & contradiction audit (thinkingmachines/inkling-2-small)
+    """
+    prior_docs = vector_store.recall_prior_context(n_results=12)
+    ugpe_ldow = sim_data.get("ugpe_ldow_diag", {})
+    em_bench = sim_data.get("em_bench", {})
+    dispelled = sim_data.get("dispelled", [])
+
+    evidence_pool = list(prior_docs)
+    evidence_pool.append(
+        f"[LOCKED_TELEMETRY] Swarm={sim_data.get('swarm_passed')}/{sim_data.get('swarm_total')} "
+        f"({sim_data.get('swarm_survival_rate')}%), D_crit={sim_data.get('effective_tau')}, "
+        f"UGPE_LDOW={json.dumps(ugpe_ldow, sort_keys=True)}"
+    )
+    if em_bench:
+        evidence_pool.append(f"[EM_BENCH] {json.dumps(em_bench, sort_keys=True)}")
+    if dispelled:
+        evidence_pool.append(f"[POOF_EXCEPTIONS] {json.dumps(dispelled, sort_keys=True)}")
+
+    cache_key = hashlib.sha256(
+        f"{title}|{prompt_text}|{json.dumps(evidence_pool, sort_keys=True)}".encode("utf-8")
+    ).hexdigest()[:24]
+    cached = _load_rag_cache(cache_key)
+    if cached:
+        return cached
+
+    kimi_query = (
+        f"First-principles governance synthesis, precedent, and operational implications for "
+        f"'{title}': {prompt_text}"
+    )
+    inkling_query = (
+        f"Check invariant bounds, D_crit thresholds, poof anomalies, drift/collapse modes, "
+        f"and sign/saturation consistency for '{title}'"
+    )
+
+    kimi_rag = nim_rerank_passages(kimi_query, evidence_pool, api_key=api_key, top_n=4)
+    inkling_rag = nim_rerank_passages(inkling_query, evidence_pool, api_key=api_key, top_n=4)
+    packets = {"kimi_rag": kimi_rag, "inkling_rag": inkling_rag}
+    _save_rag_cache(cache_key, packets)
+    return packets
+
+
+def run_inkling_rag_audit_pass(
+    title: str,
+    prompt_text: str,
+    draft_report: str,
+    inkling_rag: List[str],
+    sim_data: dict,
+    session: requests.Session,
+    endpoint: str,
+    headers: dict,
+) -> str:
+    """
+    Secondary RAG-grounded verification pass using thinkingmachines/inkling-2-small
+    (reasoning_effort='high') to catch contradictions or missing Section 5 closure.
+    """
+    api_key = headers.get("Authorization", "").replace("Bearer ", "").strip()
+    if not api_key or not draft_report.strip():
+        return draft_report
+
+    rag_block = "\n".join(f"- {item}" for item in inkling_rag) if inkling_rag else "- No prior RAG chunks."
+    audit_prompt = (
+        f"SUBJECT: {title} ({prompt_text})\n"
+        f"LOCKED D_crit: {sim_data.get('effective_tau')}\n"
+        f"INKLING RAG INVARIANT PACK:\n{rag_block}\n\n"
+        f"DRAFT REPORT TO AUDIT:\n{draft_report[-6500:]}\n\n"
+        f"TASK: Audit the draft for telemetry contradictions, boundary violations, HTML/LaTeX leaks, "
+        f"or missing Section 5 closure. If sound, reply strictly with [INKLING_AUDIT_OK]. "
+        f"Otherwise output a concise corrected appendix or replacement closing that ends with [AUDIT_REPORT_COMPLETE]."
+    )
+    payload = {
+        "model": SECONDARY_NIM_MODEL,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": audit_prompt},
+        ],
+        "temperature": 0.15,
+        "max_tokens": 1500,
+        "reasoning_effort": "high",
+    }
+    try:
+        resp = session.post(endpoint, headers=headers, json=payload, timeout=(10, 240))
+        if resp.status_code == 200:
+            verdict = resp.json()["choices"][0]["message"]["content"].strip()
+            if verdict and "[INKLING_AUDIT_OK]" not in verdict:
+                return f"{draft_report.rstrip()}\n\n### Inkling 2 Small RAG Invariant Audit\n{verdict}"
+    except Exception as e:
+        print(f"[WARN] Inkling RAG audit pass skipped: {e}")
+    return draft_report
+
+# ==============================================================================
 # 1. Persistent Vector Memory (ChromaDB)
 # ==============================================================================
 class LocalARMVectorStore:
@@ -738,7 +937,7 @@ class LocalARMVectorStore:
 
     def trap_information(self, doc_id: str, text_chunks: list):
         ids = [f"{doc_id}_{i}" for i in range(len(text_chunks))]
-        embeddings = [np.random.randn(384).astype(np.float32).tolist() for _ in text_chunks]
+        embeddings = nim_embed_texts(text_chunks, api_key=os.getenv("NVIDIA_API_KEY", NVIDIA_KEY))
         self.collection.upsert(
             ids=ids,
             documents=text_chunks,
@@ -995,11 +1194,19 @@ def _finalize_report_closure(text: str, title: str, sim_data: dict) -> str:
 
 def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, prior_memories: list) -> str:
     """
-    Multi-model iterative completion engine: Cascades across models, appends continuations
-    when a model truncates at token limits, and verifies Section 5 closure before returning.
+    Multi-model iterative completion engine: Cascades across models, injects dual-RAG
+    context for Kimi K3.1 Pro and Inkling 2 Small, appends continuations when a model
+    truncates at token limits, and runs a final Inkling RAG verification pass.
     """
     endpoint = os.getenv("NVIDIA_ENDPOINT", NVIDIA_ENDPOINT)
     api_key = os.getenv("NVIDIA_API_KEY", NVIDIA_KEY)
+
+    rag_packets = sim_data.get("rag_packets") or {
+        "kimi_rag": list(prior_memories or []),
+        "inkling_rag": list(prior_memories or []),
+    }
+    kimi_rag_str = "\n".join(f"  - {p}" for p in rag_packets.get("kimi_rag", [])) or "  - None"
+    inkling_rag_str = "\n".join(f"  - {p}" for p in rag_packets.get("inkling_rag", [])) or "  - None"
 
     accepted_str = "\n".join(
         f"  - [{c['name']}] ({c['lens']}) [VERIFIED NOMINAL]: Confidence={c['confidence']}, Variance={c['critic']}, Safety Buffer=+{c['margin']}"
@@ -1050,6 +1257,8 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
         f"- Critical Collapse Boundary (D_crit): {sim_data['effective_tau']}\n"
         f"- Validated Governance Streams:\n{accepted_str}\n"
         f"- Isolated Exceptions (Poofed):\n{dispelled_str}\n"
+        f"=== KIMI K3.1 PRO RAG EVIDENCE PACK ===\n{kimi_rag_str}\n"
+        f"=== INKLING 2 SMALL RAG INVARIANT PACK ===\n{inkling_rag_str}\n"
         f"{ugpe_ldow_str}{em_bench_str}{physics_str}\n"
         f"INSTRUCTION: Deliver a comprehensive, rigorous corporate governance and feasibility audit report for '{title}' and '{prompt_text}'. Ensure exhaustive completeness so that all sections (Executive Findings, First-Principles Mechanics/Cosmogenesis, Execution Protocol, Risk Matrix, and Final Verdict) are fully fleshed out with professional corporate language and NIST sensor annotations in brackets. End the completed report with [AUDIT_REPORT_COMPLETE]."
     )
@@ -1116,7 +1325,17 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
     if not accumulated_content:
         return generate_local_corporate_fallback(title, prompt_text, sim_data)
 
-    return _finalize_report_closure(accumulated_content, title, sim_data)
+    audited_content = run_inkling_rag_audit_pass(
+        title=title,
+        prompt_text=prompt_text,
+        draft_report=accumulated_content,
+        inkling_rag=rag_packets.get("inkling_rag", []),
+        sim_data=sim_data,
+        session=session,
+        endpoint=endpoint,
+        headers=headers,
+    )
+    return _finalize_report_closure(audited_content, title, sim_data)
 
 
 def generate_local_corporate_fallback(title: str, prompt_text: str, sim_data: dict) -> str:
@@ -1360,6 +1579,7 @@ def generate_pdf_artifact(filename: str, title: str, content: str, session_id: s
         f"ECTA & ENTERPRISE GOVERNANCE MANIFEST:\n"
         f"• SHA256 ECTA Timestamped Session: {session_id}\n"
         f"• Multi-Model Iterative Completion Protocol: Active ({len(dict.fromkeys(VIABLE_NIM_CHAT_MODELS))} Cascaded Models)\n"
+        f"• Dual-RAG Grounding: NIM Embed ({NIM_EMBED_MODEL}) + Rerank ({NIM_RERANK_MODEL})\n"
         f"• Knowledge Catalog: Registered ({len(NVIDIA_NIM_CATALOG)} Active Models)\n"
         f"• Governance Audit Scale: {EPHEMERAL_SWARM_COUNT} Probes | NIST Sensor Annotations"
     )
@@ -1399,6 +1619,13 @@ def process_and_run(title: str, issue_text: str):
 
     vector_store = LocalARMVectorStore()
     prior_memories = vector_store.recall_prior_context(n_results=2)
+    sim_data["rag_packets"] = build_dual_rag_packets(
+        vector_store=vector_store,
+        title=title,
+        prompt_text=issue_text,
+        sim_data=sim_data,
+        api_key=os.getenv("NVIDIA_API_KEY", NVIDIA_KEY),
+    )
     report_content = query_nvidia_nim_iterative(title, issue_text, sim_data, prior_memories)
 
     vector_store.trap_information(session_id, [f"Governance Audit Subject: {title}\n{report_content[:1200]}"])
