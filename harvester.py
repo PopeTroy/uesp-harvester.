@@ -36,10 +36,10 @@ from reportlab.lib.units import inch
 # ==============================================================================
 NVIDIA_KEY = os.getenv("NVIDIA_API_KEY")
 NVIDIA_ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions"
-PRIMARY_NIM_MODEL = os.getenv("PRIMARY_NIM_MODEL", "qwen/qwen4-35b-a3b")
-SECONDARY_NIM_MODEL = os.getenv("SECONDARY_NIM_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b")
-TERTIARY_COMPLETION_MODEL = os.getenv("TERTIARY_COMPLETION_MODEL", "minimaxai/minimax-m3.1-flash")
-QUATERNARY_SYNTHESIS_MODEL = os.getenv("QUATERNARY_SYNTHESIS_MODEL", "moonshotai/kimi-k3.1-pro")
+PRIMARY_NIM_MODEL = os.getenv("PRIMARY_NIM_MODEL", "moonshotai/kimi-k3.1-pro")
+SECONDARY_NIM_MODEL = os.getenv("SECONDARY_NIM_MODEL", "thinkingmachines/inkling-2-small")
+TERTIARY_COMPLETION_MODEL = os.getenv("TERTIARY_COMPLETION_MODEL", "qwen/qwen4-35b-a3b")
+QUATERNARY_SYNTHESIS_MODEL = os.getenv("QUATERNARY_SYNTHESIS_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b")
 REASONING_FALLBACK_MODEL = os.getenv("REASONING_FALLBACK_MODEL", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning")
 
 VIABLE_NIM_CHAT_MODELS = [
@@ -48,10 +48,10 @@ VIABLE_NIM_CHAT_MODELS = [
     TERTIARY_COMPLETION_MODEL,
     QUATERNARY_SYNTHESIS_MODEL,
     REASONING_FALLBACK_MODEL,
+    "minimaxai/minimax-m3.1-flash",
     "stepfun-ai/step-5-preview",
     "z-ai/glm-5-3-flash",
     "thinkingmachines/inkling-2-mini",
-    "thinkingmachines/inkling-2-small",
 ]
 
 # Ephemeral Swarm Scale for Enterprise Audit
@@ -159,7 +159,7 @@ MANDATORY CORPORATE REPORT STRUCTURE:
    - Comprehensive corporate evaluation of the subject proposition, detailing operational velocity, risk posture, and resource allocation.
    - Include a formal Markdown telemetry table (`| Operational Dimension | Corporate Assessment Focus | Evaluated Metric & Confidence | Governance Status |`) with sensors explicitly annotated in brackets per NIST guidelines (e.g., [Sentinel_Tactical], [Sentinel_Analyst], [Sentinel_Safety], [Sentinel_Creative]).
 3. **Section 2: First-Principles Mechanics & Cosmogenesis Synthesis ([Sentinel_Analyst])**:
-   - Rigorous first-principles breakdown of the subject. If and only if the subject explicitly requires physical, astrophysical, or dynamic feedback control modeling, apply the Unified Grand Prophetic Equation ($UGPE$) and Law of Dimensional Overwrite ($LDOW$) using strictly known physical constants (Universal scaling constant $k = 0.666$, Earth Gravity constant $g = 9.80665$ m/s$^2$). Avoid arbitrary constants or hallucinations.
+   - Rigorous first-principles breakdown of the subject. If and only if the subject explicitly requires physical, astrophysical, or dynamic feedback control modeling, apply the Unified Grand Prophetic Equation (UGPE) and Law of Dimensional Overwrite (LDOW) using strictly known physical constants (Universal scaling constant k = 0.666, Earth Gravity constant g = 9.80665 m/s^2). Treat all supplied telemetry numbers as locked Python outputs; do not recalculate or alter them. Avoid arbitrary constants or hallucinations.
 4. **Section 3: Strategic Execution Protocol & Operational Blueprint ([Sentinel_Safety])**:
    - Actionable corporate implementation roadmap, phased milestones, and compliance guardrails.
 5. **Section 4: Risk Mitigation & Success Criteria Matrix ([Sentinel_Creative])**:
@@ -1092,7 +1092,11 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
                 "temperature": 0.25,
                 "max_tokens": 4096
             }
-            response = session.post(endpoint, headers=headers, json=payload, timeout=(10, 180))
+            if "inkling-2" in model_name:
+                payload["reasoning_effort"] = "high"
+
+            read_timeout = 300 if ("kimi-k3.1-pro" in model_name or "inkling-2-small" in model_name) else 180
+            response = session.post(endpoint, headers=headers, json=payload, timeout=(10, read_timeout))
             if response.status_code == 200:
                 choice = response.json()["choices"][0]
                 content = choice["message"]["content"].strip()
