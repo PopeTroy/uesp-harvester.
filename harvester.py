@@ -190,7 +190,7 @@ STRICT FORMATTING PROTOCOL:
 """
 
 # ==============================================================================
-# HTML / ReportLab Sanitization Helpers
+# HTML / ReportLab Sanitization Helpers (Python 3.10+ compatible)
 # ==============================================================================
 class EphemeralSentinelParser(HTMLParser):
     """Extracts pure text nodes to guarantee ReportLab tag stack stability."""
@@ -211,8 +211,17 @@ def sanitize_reportlab_text(text: str) -> str:
 
     bold_tokens = []
     italic_tokens = []
-    text = re.sub(r"\*\*(.*?)\*\*", lambda m: (bold_tokens.append(m.group(1)) or f"__RL_BOLD_{len(bold_tokens)-1}__"), text)
-    text = re.sub(r"\*(.*?)\*", lambda m: (italic_tokens.append(m.group(1)) or f"__RL_ITALIC_{len(italic_tokens)-1}__"), text)
+
+    def _save_bold(match):
+        bold_tokens.append(match.group(1))
+        return f"__RL_BOLD_{len(bold_tokens)-1}__"
+
+    def _save_italic(match):
+        italic_tokens.append(match.group(1))
+        return f"__RL_ITALIC_{len(italic_tokens)-1}__"
+
+    text = re.sub(r"\*\*(.*?)\*\*", _save_bold, text)
+    text = re.sub(r"\*(.*?)\*", _save_italic, text)
 
     text = escape(text)
     for i, b_text in enumerate(bold_tokens):
@@ -448,7 +457,10 @@ class UGPELDOWEngine:
         health_collapse = g_ugpe_full < c.tau_ugpe
         alpha_drift = min(c.alpha_drift_cap, c.k_scaling * (drift_tot / (c.delta_max + c.eps)) * math.sqrt(max(0.0, g_ugpe_full)))
         drift_floor = max(c.drift_tot_min, abs(drift_tot))
-        alpha_collapse = min(c.alpha_collapse_cap, c.k_scaling * max(0.0, 1.0 - (g_ugpe_full / (c.tau_ugpe + c.eps))) * (c.delta_max / (drift_floor + c.eps)))
+        alpha_collapse = min(
+            c.alpha_collapse_cap,
+            c.k_scaling * max(0.0, 1.0 - (g_ugpe_full / (c.tau_ugpe + c.eps))) * (c.delta_max / (drift_floor + c.eps)),
+        )
 
         if drift_breach and health_collapse:
             mode, raw_gain = "CRISIS_CONVERGENCE", max(alpha_drift, alpha_collapse)
@@ -477,9 +489,18 @@ class UGPELDOWEngine:
         shi_curv = (tel.nodes * tel.protocols * tel.filters * tel.time_space_eff) / (
             1.0 + (tel.bottlenecks * tel.corruption) + psi_therm + c.w_kappa * abs(kappa_q) + c.eps
         )
-        g_ugpe_full = shi_curv * sigmoid(math.log(a_sym + c.eps)) * (1.0 + c.lambda_omega * math.tanh(s_omega)) * phi_newton * phi_einstein * c_q
+        g_ugpe_full = (
+            shi_curv
+            * sigmoid(math.log(a_sym + c.eps))
+            * (1.0 + c.lambda_omega * math.tanh(s_omega))
+            * phi_newton
+            * phi_einstein
+            * c_q
+        )
         drift_tot = tel.base_drift + c.lambda_n_drift * norm_f + c.lambda_k_drift * abs(kappa_q)
-        mode, alpha_drift, alpha_collapse, alpha_eff = self.compute_bifurcated_gains(g_ugpe_full, drift_tot, phi_newton, phi_einstein, gamma_safe, kappa_q)
+        mode, alpha_drift, alpha_collapse, alpha_eff = self.compute_bifurcated_gains(
+            g_ugpe_full, drift_tot, phi_newton, phi_einstein, gamma_safe, kappa_q
+        )
         trigger = mode != "STANDBY"
         blend = alpha_eff if trigger else 0.05
         next_state, _ = self.project_pi_apex([(1.0 - blend) * s + blend * t for s, t in zip(state_in, projected_target)])
@@ -534,7 +555,12 @@ def nim_rerank_passages(query: str, passages: List[str], api_key: str | None = N
         resp = requests.post(
             NIM_RERANK_ENDPOINT,
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-            json={"model": NIM_RERANK_MODEL, "query": {"text": query}, "passages": [{"text": p} for p in deduped], "top_n": top_n},
+            json={
+                "model": NIM_RERANK_MODEL,
+                "query": {"text": query},
+                "passages": [{"text": p} for p in deduped],
+                "top_n": top_n,
+            },
             timeout=(10, 60),
         )
         if resp.status_code == 200:
@@ -555,7 +581,12 @@ class LocalARMVectorStore:
     def trap_information(self, doc_id: str, text_chunks: list):
         ids = [f"{doc_id}_{i}" for i in range(len(text_chunks))]
         embeddings = nim_embed_texts(text_chunks, api_key=os.getenv("NVIDIA_API_KEY", NVIDIA_KEY))
-        self.collection.upsert(ids=ids, documents=text_chunks, embeddings=embeddings, metadatas=[{"source": doc_id} for _ in text_chunks])
+        self.collection.upsert(
+            ids=ids,
+            documents=text_chunks,
+            embeddings=embeddings,
+            metadatas=[{"source": doc_id} for _ in text_chunks],
+        )
 
     def recall_prior_context(self, n_results: int = 3) -> list:
         count = self.collection.count()
@@ -727,7 +758,12 @@ def execute_sentinel_clone_loop(title: str, prompt_text: str, policy_vec: list, 
         if res["status"] == "POOF":
             poofed += 1
             if len(dispelled) < 5:
-                dispelled.append({"name": f"Clone_{i}_Heuristic", "lens": "Unified Heuristic Stress Divergence", "confidence": max(0.5, 1.0 - res["score"] / 20.0), "critic": res["score"]})
+                dispelled.append({
+                    "name": f"Clone_{i}_Heuristic",
+                    "lens": "Unified Heuristic Stress Divergence",
+                    "confidence": max(0.5, 1.0 - res["score"] / 20.0),
+                    "critic": res["score"],
+                })
         else:
             survived += 1
     requires_physics = any(kw in (title + prompt_text).lower() for kw in ["physics", "quantum", "vacuum", "gravitational", "energy", "cosmogenesis", "astrophysics", "speed"])
@@ -845,7 +881,14 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
                 "model": SECONDARY_NIM_MODEL,
                 "messages": [
                     {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": f"Audit invariants & D_crit={sim_data['effective_tau']} against RAG={json.dumps(rag_packets.get('inkling_rag', []))}. Reply [INKLING_AUDIT_OK] or append fixes:\n{accumulated[-6000:]}"},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Audit invariants & D_crit={sim_data['effective_tau']} against "
+                            f"RAG={json.dumps(rag_packets.get('inkling_rag', []))}. Reply [INKLING_AUDIT_OK] "
+                            f"or append fixes:\n{accumulated[-6000:]}"
+                        ),
+                    },
                 ],
                 "temperature": 0.15,
                 "max_tokens": 1500,
@@ -910,9 +953,11 @@ def parse_markdown_to_story(text: str, story: list, styles: dict):
         elif line.startswith("## "):
             story.append(KeepTogether([Spacer(1, 6), safe_paragraph(line[3:], styles["H2"]), Spacer(1, 3)]))
         elif line.startswith("### ") or line.startswith("#### "):
-            story.append(KeepTogether([Spacer(1, 4), safe_paragraph(re.sub(r"^#+\s*", "", line), styles["H3"]), Spacer(1, 2)]))
+            heading_text = re.sub(r"^#+\s*", "", line)
+            story.append(KeepTogether([Spacer(1, 4), safe_paragraph(heading_text, styles["H3"]), Spacer(1, 2)]))
         elif line.startswith(("- ", "* ", "> ")):
-            story.append(safe_paragraph(f"• {re.sub(r'^[-*>]\s*', '', line)}", styles["Bullet"]))
+            bullet_text = re.sub(r"^[-*>]\s*", "", line)
+            story.append(safe_paragraph(f"• {bullet_text}", styles["Bullet"]))
             story.append(Spacer(1, 2))
         else:
             story.append(safe_paragraph(line, styles["Body"]))
@@ -961,7 +1006,11 @@ def generate_pdf_artifact(filename: str, title: str, content: str, session_id: s
         f"• Catalog Models: {len(NVIDIA_NIM_CATALOG)}"
     )
     box = Table([[safe_paragraph(manifest, styles["CompBox"])]], colWidths=[7.0 * inch])
-    box.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#E0F2F1")), ("BOX", (0, 0), (-1, -1), 1, colors.HexColor("#004D40")), ("PADDING", (0, 0), (-1, -1), 8)]))
+    box.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#E0F2F1")),
+        ("BOX", (0, 0), (-1, -1), 1, colors.HexColor("#004D40")),
+        ("PADDING", (0, 0), (-1, -1), 8),
+    ]))
     story.extend([box, Spacer(1, 14), safe_paragraph(f"UESP DIAGNOSTIC REPORT: {title}", styles["DocTitle"]), Spacer(1, 8)])
     parse_markdown_to_story(content, story, styles)
     doc.build(story)
@@ -977,7 +1026,9 @@ def process_and_run(title: str, issue_text: str):
     sim_data = execute_sentinel_clone_loop(title, issue_text, policy_vec, simd_vec, EPHEMERAL_SWARM_COUNT)
     vector_store = LocalARMVectorStore()
     prior_memories = vector_store.recall_prior_context(n_results=2)
-    sim_data["rag_packets"] = build_dual_rag_packets(vector_store, title, issue_text, sim_data, api_key=os.getenv("NVIDIA_API_KEY", NVIDIA_KEY))
+    sim_data["rag_packets"] = build_dual_rag_packets(
+        vector_store, title, issue_text, sim_data, api_key=os.getenv("NVIDIA_API_KEY", NVIDIA_KEY)
+    )
 
     report_text = query_nvidia_nim_iterative(title, issue_text, sim_data, prior_memories)
     vector_store.trap_information(session_id, [f"Governance Audit Subject: {title}\n{report_text[:1200]}"])
@@ -997,7 +1048,12 @@ def process_and_run(title: str, issue_text: str):
         if m_res.status_code in (200, 201):
             pdf_url = m_res.json().get("source_url")
             wp_body = f"{report_text}\n\nECTA Audit Token: {session_id}\n<a href='{pdf_url}' target='_blank'>📥 Download Full PDF Artifact</a>"
-            requests.post(f"{WP_URL}/uesp_record", json={"title": f"Diagnostic: {title}", "content": wp_body, "status": "publish"}, auth=(WP_USER, WP_PASS), timeout=30)
+            requests.post(
+                f"{WP_URL}/uesp_record",
+                json={"title": f"Diagnostic: {title}", "content": wp_body, "status": "publish"},
+                auth=(WP_USER, WP_PASS),
+                timeout=30,
+            )
 
 
 if __name__ == "__main__":
