@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::arch::x86_64::*;
 
 /// Locked telemetry parameters for the `avx350z` (VQ35DE / AVX2 1:6000) runtime.
-#[pyclass(from_py_object)]
+#[pyclass]
 #[derive(Clone, Debug)]
 pub struct Avx350zTelemetryConfig {
     #[pyo3(get, set)]
@@ -32,6 +32,24 @@ pub struct Avx350zTelemetryConfig {
     pub cylinder_lanes: usize,
     #[pyo3(get, set)]
     pub turbo_reserve_lanes: usize,
+}
+
+impl Default for Avx350zTelemetryConfig {
+    fn default() -> Self {
+        Self {
+            dilation_factor: 6000.0,
+            d_crit: 6.66,
+            c_q: 1.0303,
+            ldow_ratio: 1.4725,
+            ugpe_vector: 6.5312,
+            drift_tot: 0.307,
+            alpha_eff: 0.0,
+            overwrite_triggered: false,
+            gain_mode: "STANDBY".to_string(),
+            cylinder_lanes: 6,
+            turbo_reserve_lanes: 2,
+        }
+    }
 }
 
 #[pymethods]
@@ -185,7 +203,7 @@ fn avx2_quantum_tensor_transform(data: Vec<f32>) -> PyResult<Vec<f32>> {
 }
 
 #[pymodule]
-fn uesp_quantum_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn uesp_quantum_core(_py: Python<'_>, m: &PyModule) -> PyResult<()> {
     m.add_class::<Avx350zTelemetryConfig>()?;
     m.add_function(wrap_pyfunction!(generate_ecta_session_id, m)?)?;
     m.add_function(wrap_pyfunction!(avx350z_quantum_tensor_transform, m)?)?;
