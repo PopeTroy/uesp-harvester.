@@ -75,6 +75,11 @@ QUANTUM_EQUATION_MODEL = os.getenv("QUANTUM_EQUATION_MODEL", QUATERNARY_SYNTHESI
 ASTRO_EQUATION_MODEL = os.getenv("ASTRO_EQUATION_MODEL", LIGHTNING_NIM_MODEL)
 STEP_PREVIEW_MODEL = os.getenv("STEP_PREVIEW_MODEL", "stepfun-ai/step-5-preview")
 
+# PhD telemetry interpretation roles (Moonshot Kimi + Inkling 2 Mini + Inkling 2 Small)
+PHD_INTERP_PRIMARY_MODEL = os.getenv("PHD_INTERP_PRIMARY_MODEL", PRIMARY_NIM_MODEL)
+PHD_INTERP_CRITIQUE_MODEL = os.getenv("PHD_INTERP_CRITIQUE_MODEL", SECONDARY_NIM_MODEL)
+PHD_INTERP_TRIAGE_MODEL = os.getenv("PHD_INTERP_TRIAGE_MODEL", "thinkingmachines/inkling-2-mini")
+
 NEMOTRON_QUANTUM_CHAIN = [m for m in (QUANTUM_EQUATION_MODEL, REASONING_FALLBACK_MODEL) if m]
 NEMOTRON_ASTRO_CHAIN = [m for m in (ASTRO_EQUATION_MODEL, REASONING_FALLBACK_MODEL) if m]
 
@@ -513,6 +518,79 @@ def nemotron_astro_equation_pass(session: requests.Session, api_key: str, title:
     return ""
 
 
+def phd_telemetry_interpretation_pass(
+    session: requests.Session,
+    api_key: str,
+    title: str,
+    prompt_text: str,
+    sim_data: dict,
+    report_text: str,
+) -> str:
+    """PhD-level telemetry interpretation: Inkling 2 Mini triage -> Moonshot Kimi synthesis -> Inkling 2 Small critique."""
+    locked_payload = {
+        "title": title,
+        "proposition": prompt_text,
+        "swarm": {
+            "passed": sim_data.get("swarm_passed"),
+            "total": sim_data.get("swarm_total"),
+            "survival_rate": sim_data.get("swarm_survival_rate"),
+            "d_crit_used": sim_data.get("effective_tau"),
+        },
+        "ugpe_ldow_diag": sim_data.get("ugpe_ldow_diag", {}),
+        "em_bench": sim_data.get("em_bench", {}),
+        "policy_vec": sim_data.get("policy_vec", []),
+    }
+    sys_msg = (
+        "You are a PhD theoretical physics & control-systems reviewer. Interpret ONLY the locked telemetry "
+        "JSON below; distinguish numerical artifacts from physical regimes; list falsifiable checks and "
+        "confounders. Plain text only; no LaTeX delimiters or raw HTML."
+    )
+
+    triage = ""
+    try:
+        triage = _nim_chat_once(
+            session, api_key, PHD_INTERP_TRIAGE_MODEL, sys_msg,
+            f"Classify regime, drift/collapse risk, and top 3 anomalies:\n{json.dumps(locked_payload, sort_keys=True)}",
+            max_tokens=900, temperature=0.15, timeout=(10, 120),
+        )
+    except Exception as e:
+        print(f"[WARN] Inkling 2 Mini triage failed: {e}")
+
+    synthesis = ""
+    for model_name in (PHD_INTERP_PRIMARY_MODEL, PHD_INTERP_CRITIQUE_MODEL):
+        try:
+            synthesis = _nim_chat_once(
+                session, api_key, model_name, sys_msg,
+                f"Synthesize PhD-level telemetry interpretation:\n{json.dumps(locked_payload, sort_keys=True)}\n\n"
+                f"Triage:\n{triage}\n\nReport excerpt:\n{report_text[-3500:]}",
+                max_tokens=1600, temperature=0.2, timeout=(10, 240),
+            )
+            if synthesis:
+                break
+        except Exception as e:
+            print(f"[WARN] PhD synthesis model {model_name} failed: {e}")
+
+    critique = ""
+    try:
+        critique = _nim_chat_once(
+            session, api_key, PHD_INTERP_CRITIQUE_MODEL, sys_msg,
+            f"Adversarially audit claims against locked telemetry; flag over-interpretation or missing bounds:\n"
+            f"LOCKED={json.dumps(locked_payload, sort_keys=True)}\nSYNTHESIS={synthesis[:3000]}",
+            max_tokens=1100, temperature=0.1, timeout=(10, 240),
+        )
+    except Exception as e:
+        print(f"[WARN] Inkling 2 Small critique failed: {e}")
+
+    parts = []
+    if triage:
+        parts.append(f"### Inkling 2 Mini Telemetry Triage\n{triage}")
+    if synthesis:
+        parts.append(f"### Moonshot Kimi K3.1 Pro PhD Interpretation\n{synthesis}")
+    if critique:
+        parts.append(f"### Inkling 2 Small Invariant Critique\n{critique}")
+    return "\n\n".join(parts)
+
+
 def qwen_structure_and_tables_pass(title: str, report_text: str, sim_data: dict, api_key: str | None = None) -> str:
     """Qwen-led ReportLab document parser/structurer: organizes headings and pipe tables cleanly."""
     key = api_key or os.getenv("NVIDIA_API_KEY", NVIDIA_KEY)
@@ -591,6 +669,10 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
     for block in (quantum_audit, astro_audit):
         if block:
             accumulated = f"{accumulated.rstrip()}\n\n{block}"
+
+    phd_block = phd_telemetry_interpretation_pass(session, api_key, title, prompt_text, sim_data, accumulated)
+    if phd_block:
+        accumulated = f"{accumulated.rstrip()}\n\n{phd_block}"
 
     try:
         audit_resp = session.post(
@@ -716,6 +798,7 @@ def generate_pdf_artifact(filename: str, title: str, content: str, session_id: s
         f"ECTA & NIM DUAL-RAG MANIFEST:\n"
         f"• Session: {session_id}\n"
         f"• Primary / Verifier: {PRIMARY_NIM_MODEL} / {SECONDARY_NIM_MODEL}\n"
+        f"• PhD Telemetry (Mini/Kimi/Small): {PHD_INTERP_TRIAGE_MODEL} / {PHD_INTERP_PRIMARY_MODEL} / {PHD_INTERP_CRITIQUE_MODEL}\n"
         f"• Qwen Structurer: {QWEN_STRUCTURE_MODEL}\n"
         f"• Quantum / Astro Equations: {QUANTUM_EQUATION_MODEL} / {ASTRO_EQUATION_MODEL}\n"
         f"• Embed / Rerank: {NIM_EMBED_MODEL} / {NIM_RERANK_MODEL}\n"
