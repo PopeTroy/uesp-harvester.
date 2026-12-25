@@ -42,7 +42,7 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import inch
 
 # ==============================================================================
-# Credentials, Endpoints & Model Cascade
+# Credentials, Endpoints & Role-Based NIM Cascade
 # ==============================================================================
 WP_BASE_URL = "https://celsiustechmediagroup.co.za/wp-json/wp/v2"
 WP_RECORD_URL = f"{WP_BASE_URL}/uesp_record"
@@ -66,16 +66,27 @@ PRIMARY_NIM_MODEL = os.getenv("PRIMARY_NIM_MODEL", "moonshotai/kimi-k3.1-pro")
 SECONDARY_NIM_MODEL = os.getenv("SECONDARY_NIM_MODEL", "thinkingmachines/inkling-2-small")
 TERTIARY_COMPLETION_MODEL = os.getenv("TERTIARY_COMPLETION_MODEL", "qwen/qwen4-35b-a3b")
 QUATERNARY_SYNTHESIS_MODEL = os.getenv("QUATERNARY_SYNTHESIS_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b")
+LIGHTNING_NIM_MODEL = os.getenv("LIGHTNING_NIM_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
 REASONING_FALLBACK_MODEL = os.getenv("REASONING_FALLBACK_MODEL", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning")
+
+# Dedicated NIM roles
+QWEN_STRUCTURE_MODEL = os.getenv("QWEN_STRUCTURE_MODEL", TERTIARY_COMPLETION_MODEL)
+QUANTUM_EQUATION_MODEL = os.getenv("QUANTUM_EQUATION_MODEL", QUATERNARY_SYNTHESIS_MODEL)
+ASTRO_EQUATION_MODEL = os.getenv("ASTRO_EQUATION_MODEL", LIGHTNING_NIM_MODEL)
+STEP_PREVIEW_MODEL = os.getenv("STEP_PREVIEW_MODEL", "stepfun-ai/step-5-preview")
+
+NEMOTRON_QUANTUM_CHAIN = [m for m in (QUANTUM_EQUATION_MODEL, REASONING_FALLBACK_MODEL) if m]
+NEMOTRON_ASTRO_CHAIN = [m for m in (ASTRO_EQUATION_MODEL, REASONING_FALLBACK_MODEL) if m]
 
 VIABLE_NIM_CHAT_MODELS = [
     PRIMARY_NIM_MODEL,
     SECONDARY_NIM_MODEL,
-    TERTIARY_COMPLETION_MODEL,
-    QUATERNARY_SYNTHESIS_MODEL,
+    QWEN_STRUCTURE_MODEL,
+    QUANTUM_EQUATION_MODEL,
+    ASTRO_EQUATION_MODEL,
     REASONING_FALLBACK_MODEL,
     "minimaxai/minimax-m3.1-flash",
-    "stepfun-ai/step-5-preview",
+    STEP_PREVIEW_MODEL,
     "z-ai/glm-5-3-flash",
     "thinkingmachines/inkling-2-mini",
 ]
@@ -89,6 +100,7 @@ ARTIFACT_DIR = os.path.join(BASE_DIR, "artifacts")
 
 NVIDIA_NIM_CATALOG = {
     "nemotron_3_5_super_vl_120b": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "nemotron_3_5_lightning_30b_a3b": "nvidia/nemotron-3.5-lightning-30b-a3b",
     "nemotron_3_nano_omni": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
     "qwen4_35b_a3b": "qwen/qwen4-35b-a3b",
     "minimax_m3_1_flash": "minimaxai/minimax-m3.1-flash",
@@ -206,6 +218,38 @@ def nim_rerank_passages(query: str, passages: list, api_key: str | None = None, 
     except Exception as e:
         print(f"[WARN] NIM rerank fallback: {e}")
     return deduped[:top_n]
+
+
+def _nim_chat_once(
+    session: requests.Session,
+    api_key: str,
+    model: str,
+    system_msg: str,
+    user_msg: str,
+    max_tokens: int = 2048,
+    temperature: float = 0.2,
+    timeout=(10, 180),
+) -> str:
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_msg},
+            {"role": "user", "content": user_msg},
+        ],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    if "inkling-2" in model:
+        payload["reasoning_effort"] = "high"
+    resp = session.post(
+        NVIDIA_ENDPOINT,
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json", "Accept": "application/json"},
+        json=payload,
+        timeout=timeout,
+    )
+    if resp.status_code != 200:
+        return ""
+    return (resp.json().get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
 
 
 class LocalARMVectorStore:
@@ -332,6 +376,7 @@ def evaluate_ugpe_ldow_from_sim(title: str, prompt_text: str, sim_data: dict, po
         "alpha_drift": round(diag.alpha_drift, 4), "alpha_collapse": round(diag.alpha_collapse, 4),
         "alpha_eff": round(diag.alpha_eff, 4), "projection_distance": round(diag.projection_distance, 4),
         "effective_m_eff": round(diag.effective_m_eff, 4), "next_state": [round(v, 4) for v in diag.next_state],
+        "d_crit_used": round(d_crit_val, 4),
     }
 
 
@@ -358,7 +403,10 @@ def execute_sentinel_clone_loop(title: str, prompt_text: str, policy_vec: list, 
     dists = rng.dirichlet(np.ones(4), size=total_ephemeral_clones)
     survived, poofed, dispelled = engine.evaluate_swarm_batch(states, dists)
 
-    requires_physics = any(kw in (title + prompt_text).lower() for kw in ["physics", "quantum", "vacuum", "gravitational", "energy", "cosmogenesis", "astrophysics", "speed"])
+    requires_physics = any(
+        kw in (title + prompt_text).lower()
+        for kw in ["physics", "quantum", "vacuum", "gravitational", "energy", "cosmogenesis", "astrophysics", "speed", "relativity", "particle", "field"]
+    )
     sim_data = {
         "policy_vec": policy_vec,
         "effective_tau": engine.d_crit,
@@ -412,9 +460,81 @@ def run_aetheric_archon_onnx_synthesis(prompt_text: str, sim_data: dict) -> str:
         return f"# UESP Diagnostic Report (Local Baseline)\n\nContext: {prompt_text}\n\nTelemetry: {json.dumps(sim_data.get('ugpe_ldow_diag', {}))}"
     session = ort.InferenceSession(ONNX_MODEL_PATH, providers=["CPUExecutionProvider"])
     vec = np.zeros((1, 16), dtype=np.float32)
-    vec[0, :4] = [len(prompt_text) % 100 / 100.0, 0.45, 0.88, 0.12]
+    vec[0, 0] = (len(prompt_text) % 100) / 100.0
+    vec[0, 1] = float(sim_data.get("swarm_survival_rate", 50.0)) / 100.0
+    vec[0, 2] = float(sim_data.get("ugpe_ldow_diag", {}).get("g_ugpe_full", 0.5))
+    vec[0, 3] = float(sim_data.get("em_bench", {}).get("structural_order", 0.5))
+    policy_vec = (list(sim_data.get("policy_vec") or []) + [0.5] * 4)[:4]
+    vec[0, 4:8] = [float(x) for x in policy_vec]
+    vec[0, 8:] = 0.5
     out = session.run(None, {session.get_inputs()[0].name: vec})[0]
     return f"# UESP Diagnostic Report (ONNX Fallback)\n\nAction Tensor: {np.round(out[0], 4).tolist()}\n\nTelemetry: {json.dumps(sim_data.get('ugpe_ldow_diag', {}))}"
+
+
+def nemotron_quantum_equation_pass(session: requests.Session, api_key: str, title: str, sim_data: dict, report_text: str) -> str:
+    """Nemotron Super VL / Nano Omni pass for quantum confinement, phase, and operator-sign checks."""
+    prompt = (
+        f"Audit quantum confinement, decoherence gamma, phase signs, and D_crit={sim_data['effective_tau']} invariants "
+        f"for '{title}' in plain text (no LaTeX delimiters, no raw HTML). Telemetry: "
+        f"{json.dumps(sim_data.get('ugpe_ldow_diag', {}), sort_keys=True)}\n\nDraft:\n{report_text[-4000:]}"
+    )
+    for model_name in NEMOTRON_QUANTUM_CHAIN:
+        try:
+            out = _nim_chat_once(
+                session, api_key, model_name,
+                "You are a quantum-scale equation and invariant auditor. Flag sign or normalization issues explicitly.",
+                prompt, max_tokens=1100, temperature=0.1, timeout=(10, 240),
+            )
+            if out:
+                return f"### Nemotron Quantum Equation Audit ({model_name})\n{out}"
+        except Exception as e:
+            print(f"[WARN] Quantum equation model {model_name} failed: {e}")
+    return ""
+
+
+def nemotron_astro_equation_pass(session: requests.Session, api_key: str, title: str, sim_data: dict, report_text: str) -> str:
+    """Nemotron Lightning / Nano Omni pass for astrophysics scaling, units, and metric-proxy checks."""
+    prompt = (
+        f"Audit astrophysics & relativistic terms, SI/GeV units, m_eff scaling, and threshold distances "
+        f"for '{title}' in plain text (no LaTeX delimiters, no raw HTML). EM_BENCH: "
+        f"{json.dumps(sim_data.get('em_bench', {}), sort_keys=True)}\n\nDraft:\n{report_text[-4000:]}"
+    )
+    for model_name in NEMOTRON_ASTRO_CHAIN:
+        try:
+            out = _nim_chat_once(
+                session, api_key, model_name,
+                "You are an astrophysics and dimensional-analysis auditor. Verify units, bounds, and frame consistency.",
+                prompt, max_tokens=1100, temperature=0.1, timeout=(10, 180),
+            )
+            if out:
+                return f"### Nemotron Astrophysics Equation Audit ({model_name})\n{out}"
+        except Exception as e:
+            print(f"[WARN] Astro equation model {model_name} failed: {e}")
+    return ""
+
+
+def qwen_structure_and_tables_pass(title: str, report_text: str, sim_data: dict, api_key: str | None = None) -> str:
+    """Qwen-led ReportLab document parser/structurer: organizes headings and pipe tables cleanly."""
+    key = api_key or os.getenv("NVIDIA_API_KEY", NVIDIA_KEY)
+    if not key:
+        return report_text
+    session = requests.Session()
+    session.mount("https://", HTTPAdapter(max_retries=Retry(total=2, backoff_factor=1.5, status_forcelist=[429, 500, 502, 503, 504], raise_on_status=False)))
+    prompt = (
+        f"Structure '{title}' for a ReportLab PDF. Preserve all facts and equations, organize into clear #/##/### headings, "
+        f"and convert telemetry/comparisons into valid Markdown pipe tables (| col | col |). "
+        f"Telemetry: {json.dumps(sim_data.get('ugpe_ldow_diag', {}), sort_keys=True)}\n\nDraft:\n{report_text[:9000]}"
+    )
+    try:
+        structured = _nim_chat_once(
+            session, key, QWEN_STRUCTURE_MODEL,
+            "You are a technical document architect producing ReportLab-ready Markdown headings and tables.",
+            prompt, max_tokens=3072, temperature=0.15, timeout=(10, 240),
+        )
+        return structured or report_text
+    except Exception as e:
+        print(f"[WARN] Qwen structure pass skipped: {e}")
+        return report_text
 
 
 def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, prior_memories: list) -> str:
@@ -465,6 +585,12 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
 
     if not accumulated:
         return run_aetheric_archon_onnx_synthesis(prompt_text, sim_data)
+
+    quantum_audit = nemotron_quantum_equation_pass(session, api_key, title, sim_data, accumulated)
+    astro_audit = nemotron_astro_equation_pass(session, api_key, title, sim_data, accumulated)
+    for block in (quantum_audit, astro_audit):
+        if block:
+            accumulated = f"{accumulated.rstrip()}\n\n{block}"
 
     try:
         audit_resp = session.post(
@@ -555,7 +681,8 @@ def parse_markdown_to_story(text: str, story: list, styles: dict):
     flush_table()
 
 
-def generate_pdf_artifact(filename: str, title: str, content: str, session_id: str):
+def generate_pdf_artifact(filename: str, title: str, content: str, session_id: str, sim_data: dict | None = None):
+    structured_content = qwen_structure_and_tables_pass(title, content, sim_data or {})
     doc = SimpleDocTemplate(filename, pagesize=letter, rightMargin=36, leftMargin=36, topMargin=36, bottomMargin=36)
     styles = {
         "DocTitle": ParagraphStyle("DocTitle", fontName="Helvetica-Bold", fontSize=14, leading=17, textColor=colors.HexColor("#004D40")),
@@ -589,6 +716,8 @@ def generate_pdf_artifact(filename: str, title: str, content: str, session_id: s
         f"ECTA & NIM DUAL-RAG MANIFEST:\n"
         f"• Session: {session_id}\n"
         f"• Primary / Verifier: {PRIMARY_NIM_MODEL} / {SECONDARY_NIM_MODEL}\n"
+        f"• Qwen Structurer: {QWEN_STRUCTURE_MODEL}\n"
+        f"• Quantum / Astro Equations: {QUANTUM_EQUATION_MODEL} / {ASTRO_EQUATION_MODEL}\n"
         f"• Embed / Rerank: {NIM_EMBED_MODEL} / {NIM_RERANK_MODEL}\n"
         f"• Catalog Models: {len(NVIDIA_NIM_CATALOG)}"
     )
@@ -599,7 +728,7 @@ def generate_pdf_artifact(filename: str, title: str, content: str, session_id: s
         ("PADDING", (0, 0), (-1, -1), 8),
     ]))
     story.extend([box, Spacer(1, 14), safe_paragraph(f"UESP DIAGNOSTIC REPORT: {title}", styles["DocTitle"]), Spacer(1, 8)])
-    parse_markdown_to_story(content, story, styles)
+    parse_markdown_to_story(structured_content, story, styles)
     doc.build(story)
 
 
@@ -686,7 +815,7 @@ def process_and_run(title: str, issue_text: str, source_meta: dict | None = None
     vector_store.trap_information(session_id, [f"Governance Audit Subject: {title}\n{report_text[:1200]}"])
 
     pdf_name = f"Report_{session_id[:12]}.pdf"
-    generate_pdf_artifact(pdf_name, title, report_text, session_id)
+    generate_pdf_artifact(pdf_name, title, report_text, session_id, sim_data=sim_data)
     artifact_files = write_user_artifact_bundle(session_id, title, issue_text, report_text, sim_data, pdf_name, source_meta)
     sync_artifact_to_wp(title, report_text, session_id, pdf_name, artifact_files)
     return artifact_files
