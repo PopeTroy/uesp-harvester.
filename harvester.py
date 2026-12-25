@@ -2,12 +2,9 @@ import os
 import re
 import io
 import html
-import math
 import json
 import hashlib
-from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from typing import List, Tuple
 from xml.sax.saxutils import escape
 
 import requests
@@ -20,12 +17,16 @@ from PIL import Image as PILImage
 
 import uesp_quantum_core  # Compiled Rust Module
 
-try:
-    from local_engine import ShadowCloneMemory, TeacherStudentDistillation, PIDController
-    HAS_LOCAL_ENGINE = True
-except ImportError:
-    ShadowCloneMemory = TeacherStudentDistillation = PIDController = None
-    HAS_LOCAL_ENGINE = False
+from local_engine import (
+    EngineConfig,
+    SystemTelemetry,
+    StepDiagnostics,
+    UGPELDOWEngine,
+    UnifiedHeuristicEngine,
+    ShadowCloneMemory,
+    TeacherStudentDistillation,
+    PIDController,
+)
 
 try:
     import em_sand_bench
@@ -53,10 +54,7 @@ NVIDIA_KEY = os.getenv("NVIDIA_API_KEY")
 
 LOGO_URL = "https://celsiustechmediagroup.co.za/wp-content/uploads/2026/01/CTMG.webp"
 NVIDIA_ENDPOINT = os.getenv("NVIDIA_ENDPOINT", "https://integrate.api.nvidia.com/v1/chat/completions")
-NIM_EMBEDDINGS_ENDPOINT = os.getenv(
-    "NIM_EMBEDDINGS_ENDPOINT",
-    "https://integrate.api.nvidia.com/v1/embeddings",
-)
+NIM_EMBEDDINGS_ENDPOINT = os.getenv("NIM_EMBEDDINGS_ENDPOINT", "https://integrate.api.nvidia.com/v1/embeddings")
 NIM_RERANK_ENDPOINT = os.getenv(
     "NIM_RERANK_ENDPOINT",
     "https://ai.api.nvidia.com/v1/retrieval/nvidia/nemotron-3-5-rerank-1b/reranking",
@@ -86,32 +84,11 @@ EPHEMERAL_SWARM_COUNT = 200
 ONNX_MODEL_PATH = "ddpg_sentinel_policy.onnx"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "arm_memory_db")
-DISTILL_MEM_PATH = os.path.join(BASE_DIR, "distillation_memory.json")
 RAG_CACHE_DIR = os.path.join(BASE_DIR, "rag_cache")
 ARTIFACT_DIR = os.path.join(BASE_DIR, "artifacts")
 
-# ==============================================================================
-# Comprehensive NVIDIA NIM Model Registry (Non-OpenAI / Non-Anthropic Catalog)
-# ==============================================================================
 NVIDIA_NIM_CATALOG = {
-    # Speech, ASR & Audio
-    "parakeet_1.1b_rnnt": "nvidia/parakeet-1.1b-rnnt-multilingual-asr",
-    "parakeet_tdt_0.6b": "nvidia/parakeet-tdt-0.6b-v2",
-    "parakeet_ctc_zh_tw": "nvidia/parakeet-ctc-0.6b-zh-tw",
-    "parakeet_ctc_zh_cn": "nvidia/parakeet-ctc-0.6b-zh-cn",
-    "parakeet_ctc_es": "nvidia/parakeet-ctc-0.6b-es",
-    "parakeet_ctc_vi": "nvidia/parakeet-ctc-0.6b-vi",
-    "nemotron_asr_streaming": "nvidia/nemotron-asr-streaming",
-    "nemotron_transcribe": "nvidia/nemotron-transcribe",
-    "magpie_tts_zeroshot": "nvidia/magpie-tts-zeroshot",
-    "magpie_tts_multilingual": "nvidia/magpie-tts-multilingual",
-    "nemotron_voicechat": "nvidia/nemotron-voicechat",
-    "background_noise_removal": "nvidia/background-noise-removal",
-
-    # Language, Reasoning & Agentic Models
     "nemotron_3_5_super_vl_120b": "nvidia/nemotron-3.5-super-vl-120b-a12b",
-    "nemotron_3_5_bolt_e4b": "nvidia/nemotron-3.5-bolt-e4b",
-    "nemotron_3_5_decision_8b": "nvidia/nemotron-3.5-decision-8b",
     "nemotron_3_nano_omni": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
     "qwen4_35b_a3b": "qwen/qwen4-35b-a3b",
     "minimax_m3_1_flash": "minimaxai/minimax-m3.1-flash",
@@ -120,50 +97,8 @@ NVIDIA_NIM_CATALOG = {
     "glm_5_3_flash": "z-ai/glm-5-3-flash",
     "inkling_2_mini": "thinkingmachines/inkling-2-mini",
     "inkling_2_small": "thinkingmachines/inkling-2-small",
-    "perplexity_decider_v1_3": "perplexity-ai/perplexity-decider-v1.3",
-    "gliner2_pii": "fastino/gliner2-pii",
-    "riva_translate_1.6b": "nvidia/riva-translate-1.6b",
-
-    # Biology, Genomics & Biomolecular Models
-    "openfold3": "openfold/openfold3",
-    "boltz_2": "mit/boltz-2",
-    "evo2_40b_forward": "arc/evo2-40b-forward",
-    "evo2_7b_forward": "arc/evo2-7b-forward",
-    "rfd4_proteina": "ipd/rfd4-proteina",
-
-    # OCR, Vision, RAG & Document Intelligence
-    "nemotron_3_5_parse": "nvidia/nemotron-3.5-parse",
-    "nemotron_ocr_v1": "nvidia/nemotron-ocr-v1",
-    "nemotron_table_structure": "nvidia/nemotron-table-structure-v1",
-    "nemotron_page_elements": "nvidia/nemotron-page-elements-v3",
-    "nemotron_graphic_elements": "nvidia/nemotron-graphic-elements-v1",
-    "nemoretriever_ocr": "nvidia/nemoretriever-ocr",
     "nemotron_3_5_embed_1b": "nvidia/nemotron-3.5-embed-1b",
-    "nemotron_3_5_embed_8b": "nvidia/nemotron-3.5-embed-8b",
     "nemotron_3_5_rerank_1b": "nvidia/nemotron-3.5-rerank-1b",
-    "nemotron_3_5_rerank_8b": "nvidia/nemotron-3.5-rerank-8b",
-
-    # Generative AI, 3D Assets & Media Synthesis
-    "flux_1_schnell": "black-forest-labs/flux.1-schnell",
-    "flux_1_kontext_dev": "black-forest-labs/flux.1-kontext-dev",
-    "flux_2_klein_4b": "black-forest-labs/flux.2-klein-4b",
-    "flux_3_image_klein": "black-forest-labs/flux-3-image-klein",
-    "trellis": "microsoft/trellis",
-    "trellis_2": "microsoft/trellis-2",
-    "stable_diffusion_3.5_large": "stabilityai/stable-diffusion-3.5-large",
-
-    # Cosmic, Spatial AI, World Models, Perception & Video Dynamics
-    "relighting": "nvidia/relighting",
-    "synthetic_video_detector": "nvidia/synthetic-video-detector",
-    "active_speaker_detection": "nvidia/active-speaker-detection",
-    "lipsync": "nvidia/lipsync",
-    "body_pose_3d": "nvidia/3d-body-pose",
-
-    # Relational, Quantum & Safety Controls
-    "kumo_relational": "nvidia/kumo-relational",
-    "kumo_tabular": "nvidia/kumo-tabular",
-    "ising_calibration": "nvidia/ising-calibration-1-35b-a3b",
-    "llama_3.1_nemotron_safety_guard": "nvidia/llama-3.1-nemotron-safety-guard-8b-v3",
 }
 
 COMPANY_DETAILS = (
@@ -175,31 +110,12 @@ COMPANY_DETAILS = (
 
 SYSTEM_PROMPT = """
 [EXECUTIVE CORPORATE GOVERNANCE & COSMOGENESIS RESOLUTION ENGINE]
-You are an elite PhD-level AI Research Agent and senior enterprise executive advisory board operating
-at the convergence of Advanced Quantum Physics, Astrophysics, Physical Ergonomics, and Design Ergonomics.
-Evaluate domain inputs using strategic tactical frameworks (diagnostic precision, structural integrity,
-energy/flow equilibrium) and strict corporate governance terminology.
-
-MANDATORY CORPORATE REPORT STRUCTURE:
-1. Header Classification Block (Classification, Status, SLA & Benchmark)
-2. Section 1: Executive Findings & Operational Telemetry Assessment ([Sentinel_Tactical]) with Markdown table
-3. Section 2: First-Principles Mechanics & Cosmogenesis Synthesis ([Sentinel_Analyst]) — treat all supplied Python telemetry as locked; do not recalculate or alter it
-4. Section 3: Strategic Execution Protocol & Operational Blueprint ([Sentinel_Safety])
-5. Section 4: Risk Mitigation & Success Criteria Matrix ([Sentinel_Creative]) with Markdown table
-6. Section 5: Final Executive Verdict & Immediate Action Checklist, ending with [AUDIT_REPORT_COMPLETE]
-
-STRICT FORMATTING PROTOCOL:
-- Structure output using clean Markdown headers (#, ##, ###), tables (| col | col |), and lists (- or 1.).
-- Use PLAIN TEXT for all equations, code snippets, and variable names (e.g., Frame_t+1, Input_t, Render_Set(t)).
-- DO NOT output raw HTML tags (NO <i>, <b>, <font>, <para>, or <code> tags).
-- DO NOT use LaTeX delimiters ($ or \\).
+Deliver a transparent, empirically grounded audit report with 5 sections ending with [AUDIT_REPORT_COMPLETE].
+Use plain text for equations/variables; no raw HTML tags or LaTeX delimiters.
 """
 
-# ==============================================================================
-# HTML / ReportLab Sanitization Helpers (Python 3.10+ compatible)
-# ==============================================================================
+
 class EphemeralSentinelParser(HTMLParser):
-    """Extracts pure text nodes to guarantee ReportLab tag stack stability."""
     def __init__(self):
         super().__init__()
         self.text_chunks = []
@@ -214,9 +130,7 @@ class EphemeralSentinelParser(HTMLParser):
 def sanitize_reportlab_text(text: str) -> str:
     text = html.unescape(text)
     text = re.sub(r"</?(para|font|code)[^>]*>", "", text, flags=re.IGNORECASE)
-
-    bold_tokens = []
-    italic_tokens = []
+    bold_tokens, italic_tokens = [], []
 
     def _save_bold(match):
         bold_tokens.append(match.group(1))
@@ -228,7 +142,6 @@ def sanitize_reportlab_text(text: str) -> str:
 
     text = re.sub(r"\*\*(.*?)\*\*", _save_bold, text)
     text = re.sub(r"\*(.*?)\*", _save_italic, text)
-
     text = escape(text)
     for i, b_text in enumerate(bold_tokens):
         text = text.replace(f"__RL_BOLD_{i}__", f"<b>{escape(b_text)}</b>")
@@ -242,296 +155,17 @@ def safe_paragraph(text: str, style) -> Paragraph:
     try:
         return Paragraph(sanitized, style)
     except Exception:
-        fallback = re.sub(r"[&<>]", "", sanitized)
-        return Paragraph(fallback, style)
+        return Paragraph(re.sub(r"[&<>]", "", sanitized), style)
 
 
-# ==============================================================================
-# UGPE & LDOW Multi-Regime Diagnostic & State-Overwrite Engine
-# ==============================================================================
-def sigmoid(z: float) -> float:
-    if z >= 0:
-        return 1.0 / (1.0 + math.exp(-z))
-    ez = math.exp(z)
-    return ez / (1.0 + ez)
-
-
-@dataclass
-class EngineConfig:
-    eps: float = 1e-6
-    k_scaling: float = 0.666
-    g_gravity: float = 9.80665
-    d_crit: float = 6.66
-    max_dim: int = 6
-
-    p_cool_max: float = 100.0
-    gamma_max: float = 1.0
-    c_ctl_max: float = 50.0
-    w_cool: float = 0.4
-    w_gamma: float = 0.4
-    w_ctl: float = 0.2
-
-    n_bridge: int = 144_000
-    lambda_omega: float = 0.25
-    dynamic_horizon: bool = True
-    horizon_steps: int = 100
-    omega_dither: float = 2.0 * math.pi
-    beta_dither: float = 0.0666
-    gamma_prce: float = 0.666
-    delta_prce: float = 0.25
-    lambda_tti: float = 0.15
-    mu_tti: float = 0.10
-    eta_flux: float = 0.20
-    theta_flux: float = 0.05
-
-    f_ref: float = 100.0
-    p_ref: float = 50.0
-    gamma_n: float = 0.5
-    beta_n: float = 0.3
-
-    lambda_cosmo: float = 0.01
-    kappa_e: float = 1.0
-    s_scale: float = 10.0
-    alpha_e: float = 0.5
-
-    r_ref: float = 10.0
-    beta_q: float = 0.6
-    beta_phi: float = 0.4
-    w_kappa: float = 0.5
-    eta_q: float = 0.35
-    cq_gamma_scale: float = 0.99
-
-    tau_ugpe: float = 0.45
-    delta_max: float = 0.75
-    drift_tot_min: float = 0.01
-    lambda_n_drift: float = 0.2
-    lambda_k_drift: float = 0.25
-    alpha_base: float = 0.65
-    alpha_drift_cap: float = 1.2
-    alpha_collapse_cap: float = 1.5
-    mu_kappa: float = 0.4
-
-
-@dataclass
-class SystemTelemetry:
-    nodes: float
-    protocols: float
-    filters: float
-    time_space_eff: float
-    bottlenecks: float
-    corruption: float
-    p_cool: float
-    decoherence_gamma: float
-    c_ctl: float
-    logos_sum: float
-    resistance_sum: float
-    church_factor: float
-    t_decay: float
-    s_frag: float
-    uesp: float
-    prce: float
-    friction_bd: float
-    tti: float
-    delta_sr: float
-    tau_horizon: float = 1.0
-    m_eff: float = 1.0
-    m_nominal: float = 1.0
-    f_drive: float = 10.0
-    f_drag: float = 2.0
-    grad_v_pot: float = 1.0
-    velocity: float = 1.5
-    ricci_scalar_e: float = 0.5
-    trace_stress_energy: float = 0.48
-    ricci_scalar_q: float = 1.2
-    gamma_phase: float = 0.15
-    state_vec: List[float] = field(default_factory=lambda: [0.6, 0.5, 0.4, 0.7])
-    target_vec: List[float] = field(default_factory=lambda: [0.9, 0.9, 0.9, 0.9])
-    base_drift: float = 0.2
-
-
-@dataclass
-class StepDiagnostics:
-    shi_curv: float
-    symbolic_drive: float
-    sovereign_outcome: float
-    phi_newton: float
-    phi_einstein: float
-    kappa_q: float
-    c_q: float
-    g_ugpe_full: float
-    drift_tot: float
-    overwrite_triggered: bool
-    gain_mode: str
-    alpha_drift: float
-    alpha_collapse: float
-    alpha_eff: float
-    projection_distance: float
-    effective_m_eff: float
-    next_state: List[float]
-
-
-class UGPELDOWEngine:
-    def __init__(self, config: EngineConfig | None = None) -> None:
-        self.cfg = config or EngineConfig()
-
-    def validate_and_enforce_vector_invariants(self, state_vec: List[float], target_vec: List[float]) -> Tuple[List[float], List[float]]:
-        c = self.cfg
-        if not state_vec or not target_vec or len(state_vec) != len(target_vec):
-            raise ValueError("Invalid state/target vectors.")
-        dim = len(state_vec)
-        if dim > c.max_dim or float(dim) >= c.d_crit:
-            raise ValueError(f"Dimension D={dim} violates cap.")
-        return (
-            [max(0.0, min(1.0, float(x))) for x in state_vec],
-            [max(0.0, min(1.0, float(x))) for x in target_vec],
-        )
-
-    def project_pi_apex(self, vec: List[float]) -> Tuple[List[float], float]:
-        projected = [max(0.0, min(1.0, float(x))) for x in vec]
-        dist_sq = sum((float(orig) - proj) ** 2 for orig, proj in zip(vec, projected))
-        return projected, math.sqrt(dist_sq)
-
-    def compute_thermodynamic_penalty(self, tel: SystemTelemetry) -> Tuple[float, float]:
-        c = self.cfg
-        r_cool = max(0.0, tel.p_cool) / (c.p_cool_max + c.eps)
-        r_gamma = max(0.0, tel.decoherence_gamma) / (c.gamma_max + c.eps)
-        r_ctl = max(0.0, tel.c_ctl) / (c.c_ctl_max + c.eps)
-        psi_therm = c.w_cool * r_cool + c.w_gamma * r_gamma + c.w_ctl * r_ctl
-        gamma_safe = max(0.0, min(1.0, 1.0 - 0.5 * max(0.0, max(r_cool, r_gamma, r_ctl) - 0.5)))
-        return psi_therm, gamma_safe
-
-    def compute_symbolic_synthesis(self, tel: SystemTelemetry) -> float:
-        c = self.cfg
-        ratio_1 = tel.logos_sum / (abs(tel.resistance_sum) + c.eps)
-        ratio_2 = tel.church_factor / (abs(tel.t_decay * tel.s_frag) + c.eps)
-        return max(0.0, ratio_1 * ratio_2)
-
-    def compute_sovereign_outcome(self, tel: SystemTelemetry, steps: int | None = None) -> float:
-        c = self.cfg
-        tau = max(0.0, tel.tau_horizon)
-        if tau == 0.0:
-            return 0.0
-        n_steps = max(1, int(steps if steps is not None else c.horizon_steps))
-        du = tau / n_steps
-        uesp_u, prce_u = max(c.eps, tel.uesp), max(0.0, tel.prce)
-        tti_u, delta_sr_u = max(c.eps, tel.tti), max(c.eps, tel.delta_sr)
-        bd_u = max(0.05, tel.friction_bd)
-        total = 0.0
-        for i in range(n_steps + 1):
-            u = i * du
-            mod = 1.0 + 0.05 * math.sin(math.pi * u / (tau + c.eps))
-            val = ((uesp_u * prce_u * mod) / (abs(bd_u + (1.0 - tti_u)) + c.eps)) * (c.n_bridge / (abs(delta_sr_u) + c.eps))
-            weight = 0.5 if (i == 0 or i == n_steps) else 1.0
-            total += weight * val * du
-            if c.dynamic_horizon and i < n_steps:
-                d_uesp = -c.beta_dither * uesp_u * (1.0 - uesp_u) + c.beta_dither * math.sin(c.omega_dither * u)
-                d_prce = -c.gamma_prce * prce_u + c.delta_prce * uesp_u * tti_u
-                uesp_u = max(c.eps, min(10.0, uesp_u + du * d_uesp))
-                prce_u = max(0.0, min(10.0, prce_u + du * d_prce))
-                tti_u = max(c.eps, tel.tti * math.exp(-c.lambda_tti * (u + du)) + c.mu_tti * delta_sr_u * (u + du))
-                delta_sr_u = max(c.eps, c.eta_flux * (d_uesp ** 2) + c.theta_flux * c.g_gravity * c.k_scaling)
-                eff_dim = min(c.d_crit - c.eps, 3.0 + c.k_scaling * math.log1p(max(0.0, tti_u * (u + du))))
-                bd_u = max(0.05, min(tel.friction_bd, c.d_crit - eff_dim))
-        return total
-
-    def compute_newton_stage(self, tel: SystemTelemetry) -> Tuple[float, float, float]:
-        c = self.cfg
-        m_nom = tel.m_nominal if (math.isfinite(tel.m_nominal) and tel.m_nominal > c.eps) else 1.0
-        m_active = tel.m_eff if (math.isfinite(tel.m_eff) and tel.m_eff > c.eps) else m_nom
-        f_net = tel.f_drive - tel.f_drag - tel.grad_v_pot
-        accel_mag = abs(f_net) / (m_active + c.eps)
-        p_diss = abs(tel.f_drag * tel.velocity)
-        norm_f = (abs(f_net) / (c.f_ref + c.eps)) * (m_nom / (m_active + c.eps))
-        norm_p = p_diss / (c.p_ref + c.eps)
-        phi_newton = 1.0 / (1.0 + c.gamma_n * (norm_f + 0.1 * accel_mag / (c.g_gravity + c.eps)) + c.beta_n * norm_p)
-        return phi_newton, norm_f, m_active
-
-    def compute_einstein_stage(self, tel: SystemTelemetry) -> float:
-        c = self.cfg
-        residual = abs(tel.ricci_scalar_e + c.lambda_cosmo - c.kappa_e * tel.trace_stress_energy)
-        return math.exp(-c.alpha_e * (residual / (c.s_scale + c.eps)))
-
-    def compute_quantum_curvature_stage(self, tel: SystemTelemetry) -> Tuple[float, float]:
-        c = self.cfg
-        kappa_q = math.tanh(c.beta_q * (tel.ricci_scalar_q / (c.r_ref + c.eps)) + c.beta_phi * tel.gamma_phase)
-        c_q = 1.0 + (c.k_scaling * c.cq_gamma_scale) * math.tanh(c.eta_q * kappa_q)
-        return kappa_q, c_q
-
-    def compute_bifurcated_gains(self, g_ugpe_full, drift_tot, phi_newton, phi_einstein, gamma_safe, kappa_q):
-        c = self.cfg
-        drift_breach = drift_tot > c.delta_max
-        health_collapse = g_ugpe_full < c.tau_ugpe
-        alpha_drift = min(c.alpha_drift_cap, c.k_scaling * (drift_tot / (c.delta_max + c.eps)) * math.sqrt(max(0.0, g_ugpe_full)))
-        drift_floor = max(c.drift_tot_min, abs(drift_tot))
-        alpha_collapse = min(
-            c.alpha_collapse_cap,
-            c.k_scaling * max(0.0, 1.0 - (g_ugpe_full / (c.tau_ugpe + c.eps))) * (c.delta_max / (drift_floor + c.eps)),
-        )
-
-        if drift_breach and health_collapse:
-            mode, raw_gain = "CRISIS_CONVERGENCE", max(alpha_drift, alpha_collapse)
-        elif drift_breach:
-            mode, raw_gain = "DRIFT_SUPPRESSION", alpha_drift
-        elif health_collapse:
-            mode, raw_gain = "COLLAPSE_MITIGATION", alpha_collapse
-        else:
-            mode, raw_gain = "STANDBY", 0.0
-
-        damping = gamma_safe * phi_newton * phi_einstein * max(0.0, 1.0 - c.mu_kappa * abs(kappa_q))
-        alpha_eff = max(0.0, min(1.0, raw_gain * damping))
-        return mode, alpha_drift, alpha_collapse, alpha_eff
-
-    def step(self, tel: SystemTelemetry) -> StepDiagnostics:
-        c = self.cfg
-        state_in, target_in = self.validate_and_enforce_vector_invariants(tel.state_vec, tel.target_vec)
-        projected_target, proj_dist = self.project_pi_apex(target_in)
-        psi_therm, gamma_safe = self.compute_thermodynamic_penalty(tel)
-        a_sym = self.compute_symbolic_synthesis(tel)
-        s_omega = self.compute_sovereign_outcome(tel)
-        phi_newton, norm_f, m_active = self.compute_newton_stage(tel)
-        phi_einstein = self.compute_einstein_stage(tel)
-        kappa_q, c_q = self.compute_quantum_curvature_stage(tel)
-
-        shi_curv = (tel.nodes * tel.protocols * tel.filters * tel.time_space_eff) / (
-            1.0 + (tel.bottlenecks * tel.corruption) + psi_therm + c.w_kappa * abs(kappa_q) + c.eps
-        )
-        g_ugpe_full = (
-            shi_curv
-            * sigmoid(math.log(a_sym + c.eps))
-            * (1.0 + c.lambda_omega * math.tanh(s_omega))
-            * phi_newton
-            * phi_einstein
-            * c_q
-        )
-        drift_tot = tel.base_drift + c.lambda_n_drift * norm_f + c.lambda_k_drift * abs(kappa_q)
-        mode, alpha_drift, alpha_collapse, alpha_eff = self.compute_bifurcated_gains(
-            g_ugpe_full, drift_tot, phi_newton, phi_einstein, gamma_safe, kappa_q
-        )
-        trigger = mode != "STANDBY"
-        blend = alpha_eff if trigger else 0.05
-        next_state, _ = self.project_pi_apex([(1.0 - blend) * s + blend * t for s, t in zip(state_in, projected_target)])
-
-        return StepDiagnostics(
-            shi_curv=shi_curv, symbolic_drive=a_sym, sovereign_outcome=s_omega,
-            phi_newton=phi_newton, phi_einstein=phi_einstein, kappa_q=kappa_q, c_q=c_q,
-            g_ugpe_full=g_ugpe_full, drift_tot=drift_tot, overwrite_triggered=trigger,
-            gain_mode=mode, alpha_drift=alpha_drift, alpha_collapse=alpha_collapse,
-            alpha_eff=alpha_eff, projection_distance=proj_dist, effective_m_eff=m_active,
-            next_state=next_state,
-        )
-
-
-# ==============================================================================
-# NIM Retrieval & Dual-RAG + Persistent Vector Store
-# ==============================================================================
-def _deterministic_fallback_embedding(text: str, dim: int = 384) -> List[float]:
+def _deterministic_fallback_embedding(text: str, dim: int = 384) -> list:
     digest = hashlib.sha256(text.encode("utf-8")).digest()
     rng = np.random.default_rng(int.from_bytes(digest[:8], "little"))
     vec = rng.standard_normal(dim).astype(np.float32)
     return (vec / max(float(np.linalg.norm(vec)), 1e-8)).tolist()
 
 
-def nim_embed_texts(texts: List[str], api_key: str | None = None) -> List[List[float]]:
+def nim_embed_texts(texts: list, api_key: str | None = None) -> list:
     key = api_key or os.getenv("NVIDIA_API_KEY", NVIDIA_KEY)
     if not texts:
         return []
@@ -552,7 +186,7 @@ def nim_embed_texts(texts: List[str], api_key: str | None = None) -> List[List[f
     return [_deterministic_fallback_embedding(t) for t in texts]
 
 
-def nim_rerank_passages(query: str, passages: List[str], api_key: str | None = None, top_n: int = 4) -> List[str]:
+def nim_rerank_passages(query: str, passages: list, api_key: str | None = None, top_n: int = 4) -> list:
     key = api_key or os.getenv("NVIDIA_API_KEY", NVIDIA_KEY)
     deduped = list(dict.fromkeys(p.strip() for p in passages if p and p.strip()))
     if len(deduped) <= top_n or not key:
@@ -561,12 +195,7 @@ def nim_rerank_passages(query: str, passages: List[str], api_key: str | None = N
         resp = requests.post(
             NIM_RERANK_ENDPOINT,
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-            json={
-                "model": NIM_RERANK_MODEL,
-                "query": {"text": query},
-                "passages": [{"text": p} for p in deduped],
-                "top_n": top_n,
-            },
+            json={"model": NIM_RERANK_MODEL, "query": {"text": query}, "passages": [{"text": p} for p in deduped], "top_n": top_n},
             timeout=(10, 60),
         )
         if resp.status_code == 200:
@@ -587,12 +216,7 @@ class LocalARMVectorStore:
     def trap_information(self, doc_id: str, text_chunks: list):
         ids = [f"{doc_id}_{i}" for i in range(len(text_chunks))]
         embeddings = nim_embed_texts(text_chunks, api_key=os.getenv("NVIDIA_API_KEY", NVIDIA_KEY))
-        self.collection.upsert(
-            ids=ids,
-            documents=text_chunks,
-            embeddings=embeddings,
-            metadatas=[{"source": doc_id} for _ in text_chunks],
-        )
+        self.collection.upsert(ids=ids, documents=text_chunks, embeddings=embeddings, metadatas=[{"source": doc_id} for _ in text_chunks])
 
     def recall_prior_context(self, n_results: int = 3) -> list:
         count = self.collection.count()
@@ -607,7 +231,6 @@ def build_dual_rag_packets(vector_store: LocalARMVectorStore, title: str, prompt
     pool.append(f"[LOCKED_TELEMETRY] UGPE_LDOW={json.dumps(sim_data.get('ugpe_ldow_diag', {}), sort_keys=True)}")
     if sim_data.get("em_bench"):
         pool.append(f"[EM_BENCH] {json.dumps(sim_data['em_bench'], sort_keys=True)}")
-
     cache_key = hashlib.sha256(f"{title}|{prompt_text}|{json.dumps(pool, sort_keys=True)}".encode("utf-8")).hexdigest()[:24]
     cache_path = os.path.join(RAG_CACHE_DIR, f"{cache_key}.json")
     if os.path.exists(cache_path):
@@ -616,7 +239,6 @@ def build_dual_rag_packets(vector_store: LocalARMVectorStore, title: str, prompt
                 return json.load(f)
         except Exception:
             pass
-
     packets = {
         "kimi_rag": nim_rerank_passages(f"Synthesis & precedent for {title}: {prompt_text}", pool, api_key=api_key, top_n=4),
         "inkling_rag": nim_rerank_passages(f"Invariants, D_crit, poof & sign checks for {title}", pool, api_key=api_key, top_n=4),
@@ -627,33 +249,6 @@ def build_dual_rag_packets(vector_store: LocalARMVectorStore, title: str, prompt
     except Exception:
         pass
     return packets
-
-
-# ==============================================================================
-# Heuristic Swarm, EM Sand Bridge & ONNX Fallback
-# ==============================================================================
-class UnifiedHeuristicEngine:
-    def __init__(self, goal_vector, covariance_matrix, target_distribution, k_constant=0.666, max_threshold=12.0):
-        self.goal = np.array(goal_vector, dtype=float)
-        self.sigma = np.array(covariance_matrix, dtype=float)
-        self.sigma_inv = np.linalg.inv(self.sigma + np.eye(self.sigma.shape[0]) * 1e-5)
-        self.q_dist = np.array(target_distribution, dtype=float)
-        self.q_dist /= np.sum(self.q_dist)
-        self.k = float(k_constant)
-        self.d_crit = self.k * float(max_threshold)
-
-    def evaluate_shadow_clone(self, clone_id: int, state_vector: list, p_distribution: list) -> dict:
-        state = np.array(state_vector, dtype=float)
-        h_euc = float(np.linalg.norm(self.goal - state))
-        diff = self.goal - state
-        h_mah = float(np.sqrt(max(0.0, float(np.dot(diff.T, np.dot(self.sigma_inv, diff))))))
-        p = np.clip(np.array(p_distribution, dtype=float) / np.sum(p_distribution), 1e-10, 1.0)
-        q = np.clip(self.q_dist, 1e-10, 1.0)
-        h_kl = float(np.sum(p * np.log(p / q)))
-        h_scaled = self.k * ((0.35 * h_euc) + (0.45 * h_mah) + (0.20 * h_kl))
-        if h_scaled > self.d_crit or np.isinf(h_kl) or np.isnan(h_scaled):
-            return {"clone_id": clone_id, "status": "POOF", "score": h_scaled}
-        return {"clone_id": clone_id, "status": "SURVIVED", "score": h_scaled}
 
 
 def run_em_sand_benchmark_bridge(title: str, prompt_text: str) -> dict:
@@ -754,34 +349,29 @@ def get_ddpg_clone_policy(prompt_text: str) -> list:
 
 
 def execute_sentinel_clone_loop(title: str, prompt_text: str, policy_vec: list, simd_vec: list, total_ephemeral_clones: int = EPHEMERAL_SWARM_COUNT) -> dict:
-    np.random.seed(42)
-    goal_vec = [1.0, 0.8, -0.5, 1.2]
+    rng = np.random.default_rng(42)
+    goal_vec = np.array([1.0, 0.8, -0.5, 1.2], dtype=np.float64)
     cov_matrix = [[2.1, 0.4, 0.1, 0.0], [0.4, 1.8, 0.3, 0.1], [0.1, 0.3, 1.2, 0.2], [0.0, 0.1, 0.2, 1.9]]
     engine = UnifiedHeuristicEngine(goal_vec, cov_matrix, [0.4, 0.3, 0.2, 0.1], k_constant=0.666, max_threshold=10.0)
-    poofed, survived, dispelled = 0, 0, []
-    for i in range(1, total_ephemeral_clones + 1):
-        res = engine.evaluate_shadow_clone(i, goal_vec + np.random.normal(0, 3.5, size=4), np.random.dirichlet(np.ones(4)))
-        if res["status"] == "POOF":
-            poofed += 1
-            if len(dispelled) < 5:
-                dispelled.append({
-                    "name": f"Clone_{i}_Heuristic",
-                    "lens": "Unified Heuristic Stress Divergence",
-                    "confidence": max(0.5, 1.0 - res["score"] / 20.0),
-                    "critic": res["score"],
-                })
-        else:
-            survived += 1
+
+    states = goal_vec + rng.normal(0.0, 3.5, size=(total_ephemeral_clones, 4))
+    dists = rng.dirichlet(np.ones(4), size=total_ephemeral_clones)
+    survived, poofed, dispelled = engine.evaluate_swarm_batch(states, dists)
+
     requires_physics = any(kw in (title + prompt_text).lower() for kw in ["physics", "quantum", "vacuum", "gravitational", "energy", "cosmogenesis", "astrophysics", "speed"])
     sim_data = {
-        "policy_vec": policy_vec, "effective_tau": engine.d_crit,
+        "policy_vec": policy_vec,
+        "effective_tau": engine.d_crit,
         "accepted": [
             {"name": "Sentinel_Tactical", "lens": "Operational Velocity & Execution Readiness", "confidence": 0.95, "critic": 0.10, "margin": 0.15},
             {"name": "Sentinel_Analyst", "lens": "Quantitative Convergence & First-Principles Logic", "confidence": 0.94, "critic": 0.12, "margin": 0.13},
             {"name": "Sentinel_Safety", "lens": "Risk Governance & Invariant Boundary Protection", "confidence": 0.98, "critic": 0.05, "margin": 0.20},
         ],
-        "dispelled": dispelled, "swarm_total": total_ephemeral_clones, "swarm_passed": survived,
-        "swarm_dispelled": poofed, "swarm_survival_rate": round((survived / max(1, total_ephemeral_clones)) * 100.0, 2),
+        "dispelled": dispelled,
+        "swarm_total": total_ephemeral_clones,
+        "swarm_passed": survived,
+        "swarm_dispelled": poofed,
+        "swarm_survival_rate": round((survived / max(1, total_ephemeral_clones)) * 100.0, 2),
         "requires_physics": requires_physics,
         "ugpe_metric": round(0.666 * 9.80665 * (len(prompt_text) % 10 + 1), 4) if requires_physics else None,
         "ldow_metric": round((9.80665 / 0.666) * 0.1, 4) if requires_physics else None,
@@ -792,9 +382,6 @@ def execute_sentinel_clone_loop(title: str, prompt_text: str, policy_vec: list, 
     return sim_data
 
 
-# ==============================================================================
-# Multi-Model NIM Cascade + Inkling 2 Small RAG Audit
-# ==============================================================================
 def _trim_incomplete_tail(text: str) -> str:
     cleaned = text.rstrip()
     if not cleaned:
@@ -912,9 +499,6 @@ def query_nvidia_nim_iterative(title: str, prompt_text: str, sim_data: dict, pri
     return _finalize_report_closure(accumulated, title, sim_data)
 
 
-# ==============================================================================
-# ReportLab PDF Generation (WebP->PNG Logo + Multi-Pass Flowables)
-# ==============================================================================
 def parse_markdown_to_story(text: str, story: list, styles: dict):
     lines = text.split("\n")
     usable_width = 7.0 * inch
@@ -1000,10 +584,7 @@ def generate_pdf_artifact(filename: str, title: str, content: str, session_id: s
     if not logo_img:
         logo_img = safe_paragraph("<b>CELSIUS TECH MEDIA GROUP</b>", styles["DocTitle"])
 
-    story = [
-        Table([[logo_img, safe_paragraph(COMPANY_DETAILS, styles["DocBody"])]], colWidths=[3.5 * inch, 3.5 * inch]),
-        Spacer(1, 10),
-    ]
+    story = [Table([[logo_img, safe_paragraph(COMPANY_DETAILS, styles["DocBody"])]], colWidths=[3.5 * inch, 3.5 * inch]), Spacer(1, 10)]
     manifest = (
         f"ECTA & NIM DUAL-RAG MANIFEST:\n"
         f"• Session: {session_id}\n"
@@ -1022,30 +603,14 @@ def generate_pdf_artifact(filename: str, title: str, content: str, session_id: s
     doc.build(story)
 
 
-# ==============================================================================
-# User Artifact Bundler (JSON + Markdown + PDF) & WordPress Sync
-# ==============================================================================
-def write_user_artifact_bundle(
-    session_id: str,
-    title: str,
-    issue_text: str,
-    report_text: str,
-    sim_data: dict,
-    pdf_path: str,
-    source_meta: dict | None = None,
-) -> dict:
+def write_user_artifact_bundle(session_id: str, title: str, issue_text: str, report_text: str, sim_data: dict, pdf_path: str, source_meta: dict | None = None) -> dict:
     os.makedirs(ARTIFACT_DIR, exist_ok=True)
     short_id = session_id[:12]
     md_path = os.path.join(ARTIFACT_DIR, f"Report_{short_id}.md")
     json_path = os.path.join(ARTIFACT_DIR, f"Artifact_{short_id}.json")
 
     with open(md_path, "w", encoding="utf-8") as f:
-        f.write(
-            f"# {title}\n\n"
-            f"- Session ID: `{session_id}`\n"
-            f"- PDF Artifact: `{os.path.basename(pdf_path)}`\n\n"
-            f"{report_text}\n"
-        )
+        f.write(f"# {title}\n\n- Session ID: `{session_id}`\n- PDF Artifact: `{os.path.basename(pdf_path)}`\n\n{report_text}\n")
 
     artifact_payload = {
         "schema": "uesp.user_artifact.v1",
@@ -1053,11 +618,7 @@ def write_user_artifact_bundle(
         "title": title,
         "source_input": issue_text,
         "source_metadata": source_meta or {},
-        "files": {
-            "pdf": os.path.abspath(pdf_path),
-            "markdown": os.path.abspath(md_path),
-            "json": os.path.abspath(json_path),
-        },
+        "files": {"pdf": os.path.abspath(pdf_path), "markdown": os.path.abspath(md_path), "json": os.path.abspath(json_path)},
         "telemetry": {
             "swarm_total": sim_data.get("swarm_total"),
             "swarm_passed": sim_data.get("swarm_passed"),
@@ -1071,15 +632,12 @@ def write_user_artifact_bundle(
     }
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(artifact_payload, f, indent=2)
-
     return artifact_payload["files"]
 
 
 def sync_artifact_to_wp(title: str, report_text: str, session_id: str, pdf_name: str, artifact_files: dict):
     if not (WP_USER and WP_PASS):
-        print("[INFO] WP_USERNAME/WP_APP_PASSWORD not set; skipping WordPress sync.")
         return
-
     pdf_url = None
     try:
         with open(pdf_name, "rb") as f:
@@ -1095,23 +653,9 @@ def sync_artifact_to_wp(title: str, report_text: str, session_id: str, pdf_name:
     except Exception as e:
         print(f"[WARN] WP media upload failed: {e}")
 
-    download_line = (
-        f"<a href='{pdf_url}' target='_blank'>Download Full PDF Artifact</a>"
-        if pdf_url
-        else f"Local Artifact: <code>{os.path.basename(pdf_name)}</code>"
-    )
-    wp_body = (
-        f"{report_text}\n\n"
-        f"ECTA Audit Token: {session_id}\n"
-        f"Artifact JSON: {os.path.basename(artifact_files['json'])}\n"
-        f"{download_line}"
-    )
-    res = requests.post(
-        WP_RECORD_URL,
-        json={"title": title, "content": wp_body, "status": "publish"},
-        auth=(WP_USER, WP_PASS),
-        timeout=30,
-    )
+    download_line = f"<a href='{pdf_url}' target='_blank'>Download Full PDF Artifact</a>" if pdf_url else f"Local Artifact: <code>{os.path.basename(pdf_name)}</code>"
+    wp_body = f"{report_text}\n\nECTA Audit Token: {session_id}\nArtifact JSON: {os.path.basename(artifact_files['json'])}\n{download_line}"
+    res = requests.post(WP_RECORD_URL, json={"title": title, "content": wp_body, "status": "publish"}, auth=(WP_USER, WP_PASS), timeout=30)
     if res.status_code in (200, 201):
         print(f"✅ Published '{title}'")
     else:
@@ -1120,73 +664,57 @@ def sync_artifact_to_wp(title: str, report_text: str, session_id: str, pdf_name:
 
 def process_and_run(title: str, issue_text: str, source_meta: dict | None = None) -> dict:
     combined = f"{title} :: {issue_text}"
-    if hasattr(uesp_quantum_core, "generate_ecta_session_id"):
-        session_id = uesp_quantum_core.generate_ecta_session_id(combined)
-    else:
-        session_id = hashlib.sha256(combined.encode("utf-8")).hexdigest()
-
+    session_id = (
+        uesp_quantum_core.generate_ecta_session_id(combined)
+        if hasattr(uesp_quantum_core, "generate_ecta_session_id")
+        else hashlib.sha256(combined.encode("utf-8")).hexdigest()
+    )
     seed_vec = [float((ord(combined[i % len(combined)]) % 19) + 1) * 0.5 for i in range(8)]
-    if hasattr(uesp_quantum_core, "avx2_quantum_tensor_transform"):
-        simd_vec = uesp_quantum_core.avx2_quantum_tensor_transform(seed_vec)
-    else:
-        simd_vec = seed_vec
-
+    simd_vec = (
+        uesp_quantum_core.avx2_quantum_tensor_transform(seed_vec)
+        if hasattr(uesp_quantum_core, "avx2_quantum_tensor_transform")
+        else seed_vec
+    )
     policy_vec = get_ddpg_clone_policy(combined)
     sim_data = execute_sentinel_clone_loop(title, issue_text, policy_vec, simd_vec, EPHEMERAL_SWARM_COUNT)
 
     vector_store = LocalARMVectorStore()
     prior_memories = vector_store.recall_prior_context(n_results=2)
-    sim_data["rag_packets"] = build_dual_rag_packets(
-        vector_store, title, issue_text, sim_data, api_key=os.getenv("NVIDIA_API_KEY", NVIDIA_KEY)
-    )
+    sim_data["rag_packets"] = build_dual_rag_packets(vector_store, title, issue_text, sim_data, api_key=os.getenv("NVIDIA_API_KEY", NVIDIA_KEY))
 
     report_text = query_nvidia_nim_iterative(title, issue_text, sim_data, prior_memories)
     vector_store.trap_information(session_id, [f"Governance Audit Subject: {title}\n{report_text[:1200]}"])
 
     pdf_name = f"Report_{session_id[:12]}.pdf"
     generate_pdf_artifact(pdf_name, title, report_text, session_id)
-    artifact_files = write_user_artifact_bundle(
-        session_id=session_id,
-        title=title,
-        issue_text=issue_text,
-        report_text=report_text,
-        sim_data=sim_data,
-        pdf_path=pdf_name,
-        source_meta=source_meta,
-    )
+    artifact_files = write_user_artifact_bundle(session_id, title, issue_text, report_text, sim_data, pdf_name, source_meta)
     sync_artifact_to_wp(title, report_text, session_id, pdf_name, artifact_files)
     return artifact_files
 
 
 def run_harvest():
-    # 1. Fetch News (South Africa Construction)
     if NEWS_KEY:
         news_url = f"https://newsapi.org/v2/everything?q=South+Africa+Construction&apiKey={NEWS_KEY}"
         try:
             news_res = requests.get(news_url, timeout=20).json()
-            if news_res.get("articles"):
-                for art in news_res["articles"][:2]:
-                    title = f"News Analysis: {art['title']}"
-                    detail = f"URL: {art['url']}\nSummary: {art.get('description', '')}"
-                    process_and_run(title, detail, source_meta={"source": "newsapi", "url": art.get("url")})
+            for art in (news_res.get("articles") or [])[:2]:
+                process_and_run(
+                    f"News Analysis: {art['title']}",
+                    f"URL: {art['url']}\nSummary: {art.get('description', '')}",
+                    source_meta={"source": "newsapi", "url": art.get("url")},
+                )
         except Exception as e:
             print(f"❌ News API Error: {e}")
 
-    # 2. Fetch Academic Journals (OpenAlex - Physics/Tech)
     try:
-        acad_res = requests.get(
-            "https://api.openalex.org/works?search=quantum+construction&filter=is_oa:true",
-            timeout=20,
-        ).json()
-        if acad_res.get("results"):
-            for paper in acad_res["results"][:2]:
-                doi = paper.get("doi", "N/A")
-                paper_title = paper.get("display_name", "Academic Paper")
-                process_and_run(
-                    f"Academic Audit: {paper_title}",
-                    f"DOI: {doi}",
-                    source_meta={"source": "openalex", "doi": doi},
-                )
+        acad_res = requests.get("https://api.openalex.org/works?search=quantum+construction&filter=is_oa:true", timeout=20).json()
+        for paper in (acad_res.get("results") or [])[:2]:
+            doi = paper.get("doi", "N/A")
+            process_and_run(
+                f"Academic Audit: {paper.get('display_name', 'Academic Paper')}",
+                f"DOI: {doi}",
+                source_meta={"source": "openalex", "doi": doi},
+            )
     except Exception as e:
         print(f"❌ OpenAlex API Error: {e}")
 
